@@ -93,6 +93,10 @@ export class AIChatContentChild extends JSWindowActorChild {
   }
 
   async receiveMessage(message) {
+    if (message.name === "AIChatContent:GetMessages") {
+      return this.#getRenderedMessages();
+    }
+
     const mapping =
       AIChatContentChild.#EVENT_MAPPINGS_FROM_PARENT[message.name];
 
@@ -105,6 +109,31 @@ export class AIChatContentChild extends JSWindowActorChild {
 
     const payload = message.data;
     return this.#dispatchToChatContent(mapping.event, payload);
+  }
+
+  /**
+   * Serialize the currently rendered `<ai-chat-message>`. This returns the content
+   * only as the user sees it.
+   *
+   * @returns {Promise<Array<{role: string, message: string, hasRendered: boolean}>>}
+   */
+  async #getRenderedMessages() {
+    const contentEl = this.document.querySelector("ai-chat-content");
+    if (!contentEl) {
+      return [];
+    }
+    await contentEl.wrappedJSObject.updateComplete;
+    const messageEls = contentEl.shadowRoot.querySelectorAll("ai-chat-message");
+    return Array.from(messageEls, el => {
+      const { role, message } = el.wrappedJSObject;
+      return {
+        role,
+        message,
+        hasRendered: !!el.shadowRoot?.querySelector(
+          ".message-assistant, .message-user"
+        ),
+      };
+    });
   }
 
   #dispatchToChatContent(eventName, payload) {

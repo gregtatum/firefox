@@ -29,6 +29,12 @@ const lazy = XPCOMUtils.declareLazy({
   BrowserWindowTracker: "resource:///modules/BrowserWindowTracker.sys.mjs",
   ChatConversation:
     "moz-src:///browser/components/aiwindow/ui/modules/ChatConversation.sys.mjs",
+  AIWindowUI:
+    "moz-src:///browser/components/aiwindow/ui/modules/AIWindowUI.sys.mjs",
+  AIWindow:
+    "moz-src:///browser/components/aiwindow/ui/modules/AIWindow.sys.mjs",
+  setTimeout: "resource://gre/modules/Timer.sys.mjs",
+  clearTimeout: "resource://gre/modules/Timer.sys.mjs",
 });
 
 /**
@@ -61,6 +67,85 @@ function getActor(name) {
  * per-conversation ids, plus something to release them.
  */
 const CURRENT_CONVERSATION = "conversation";
+
+/**
+ * Mirrors ContentTaskUtils.waitForMutationCondition, bounded by a timeout.
+ *
+ * @param {object} options
+ * @param {Node} options.target
+ * @param {MutationObserverInit} options.observeOptions
+ * @param {() => boolean} options.checkFn
+ * @param {string} [options.message]
+ * @param {number} [options.timeoutMs]
+ * @returns {Promise<void>}
+ */
+function waitForMutationCondition({
+  target,
+  observeOptions,
+  checkFn,
+  message,
+  timeoutMs = 60000,
+}) {
+  if (checkFn()) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve, reject) => {
+    const timer = lazy.setTimeout(() => {
+      observer.disconnect();
+      reject(new Error(message ?? "Timed out waiting for condition."));
+    }, timeoutMs);
+    const observer = new target.documentGlobal.MutationObserver(() => {
+      if (!checkFn()) {
+        return;
+      }
+      lazy.clearTimeout(timer);
+      observer.disconnect();
+      resolve();
+    });
+    observer.observe(target, observeOptions);
+  });
+}
+
+/**
+ * Open the Smart Window sidebar if it is not already open, and return its
+ * `<browser>` element.
+ *
+ * @returns {Promise<XULElement>}
+ */
+async function ensureSidebarOpen() {
+  const window = lazy.BrowserWindowTracker.getTopWindow();
+  if (!window) {
+    throw new Error("No browser window is available for the AI driver.");
+  }
+  // The smartbar is only shown once the window is in Smart Window mode.
+  if (!lazy.AIWindow.isAIWindowActive(window)) {
+    lazy.AIWindow.toggleAIWindow(window, true, "automation");
+  }
+  if (!lazy.AIWindowUI.isSidebarOpen(window)) {
+    await lazy.AIWindowUI.openSidebar(window);
+  }
+  const aiBrowser = window.document.getElementById(lazy.AIWindowUI.BROWSER_ID);
+  if (!aiBrowser) {
+    throw new Error("The AI Window sidebar browser did not appear.");
+  }
+  await lazy.AIWindowUI.focusSidebar(window, aiBrowser);
+  return aiBrowser;
+}
+
+/**
+ * Resolve the live `<ai-window>` element for the already-open sidebar.
+ *
+ * @returns {Promise<any>}
+ */
+async function getOpenAIWindowElement() {
+  const window = lazy.BrowserWindowTracker.getTopWindow();
+  const aiBrowser =
+    window && window.document.getElementById(lazy.AIWindowUI.BROWSER_ID);
+  if (!aiBrowser || !lazy.AIWindowUI.isSidebarOpen(window)) {
+    throw new Error("The AI Window sidebar is not open.");
+  }
+  return lazy.AIWindowUI.getAiWindowElement(aiBrowser);
+}
 
 /**
  * The toolkit commands plus the ones that need `browser/`.
@@ -96,6 +181,126 @@ export const commands = {
     const conversation = new lazy.ChatConversation(/** @type {any} */ ({}));
     ctx.sessions.set(CURRENT_CONVERSATION, conversation);
     return { ok: true, conversationId: conversation.id };
+  },
+
+  /**
+   * Open the Smart Window sidebar on the current tab.
+   *
+   * @param {DriverContext} _ctx
+   */
+  async open_sidebar(_ctx) {
+    await ensureSidebarOpen();
+    return { ok: true };
+  },
+
+  /**
+   * Submit a Smart Window chat turn.
+   *
+   * @param {DriverContext} _ctx
+   * @param {string} text
+   */
+  async submit_chat_turn(_ctx, text) {
+    if (typeof text !== "string" || !text) {
+      throw new Error("Expected a non-empty question string.");
+    }
+    await ensureSidebarOpen();
+    const aiWindowElement = await getOpenAIWindowElement();
+    const smartbar = aiWindowElement.shadowRoot?.querySelector(
+      "#ai-window-smartbar"
+    );
+    if (!smartbar) {
+      throw new Error("The smartbar is not present.");
+    }
+    await waitForMutationCondition({
+      target: smartbar,
+      observeOptions: { childList: true, subtree: true },
+      checkFn: () => !!smartbar.inputField,
+      message: "Timed out waiting for the smartbar editor to be ready.",
+      timeoutMs: 10000,
+    });
+
+    const win = smartbar.documentGlobal;
+    const dataTransfer = new win.DataTransfer();
+    dataTransfer.setData("text/plain", text);
+    smartbar.inputField.paste(dataTransfer);
+
+    // Use a real keydown/keyup, not a synthetic dispatchEvent(), so it drives the
+    // native input pipeline the same way a hardware Enter press would.
+    const textInputProcessor = Cc[
+      "@mozilla.org/text-input-processor;1"
+    ].createInstance(Ci.nsITextInputProcessor);
+    if (!textInputProcessor.beginInputTransaction(win, () => true)) {
+      throw new Error(
+        "Could not begin an input transaction for the smartbar's window."
+      );
+    }
+    const enterEvent = new win.KeyboardEvent("", {
+      key: "Enter",
+      code: "Enter",
+      keyCode: win.KeyboardEvent.DOM_VK_RETURN,
+    });
+    textInputProcessor.keydown(enterEvent);
+    textInputProcessor.keyup(enterEvent);
+    return { ok: true };
+  },
+
+  /**
+   * Wait for the Smart Window turn to complete.
+   *
+   * @param {DriverContext} _ctx
+   * @param {{ startTimeoutMs?: number, timeoutMs?: number }} [options]
+   */
+  async wait_for_turn_complete(
+    _ctx,
+    { startTimeoutMs = 5000, timeoutMs = 60000 } = {}
+  ) {
+    const aiWindowElement = await getOpenAIWindowElement();
+    const inputCta = aiWindowElement.shadowRoot
+      ?.querySelector("#ai-window-smartbar")
+      ?.querySelector("input-cta");
+    if (!inputCta) {
+      throw new Error("The smartbar's input-cta is not present.");
+    }
+    const observeOptions = { attributes: true, attributeFilter: ["action"] };
+
+    await waitForMutationCondition({
+      target: inputCta,
+      observeOptions,
+      checkFn: () => inputCta.getAttribute("action") === "stop",
+      timeoutMs: startTimeoutMs,
+      message: "Timed out waiting for generation to start.",
+    });
+    await waitForMutationCondition({
+      target: inputCta,
+      observeOptions,
+      checkFn: () => inputCta.getAttribute("action") !== "stop",
+      timeoutMs,
+      message: "Timed out waiting for generation to finish.",
+    });
+    return { ok: true };
+  },
+
+  /**
+   * Get the chat messages as a user seets them.
+   *
+   * @param {DriverContext} _ctx
+   * @returns {Promise<Array<{role: string, message: string, hasRendered: boolean}>>}
+   */
+  async get_rendered_messages(_ctx) {
+    const aiWindowElement = await getOpenAIWindowElement();
+    const aichatBrowser =
+      aiWindowElement.shadowRoot?.querySelector("#aichat-browser");
+    if (!aichatBrowser) {
+      throw new Error("The aichat-content browser is not present yet.");
+    }
+    const actor =
+      aichatBrowser.browsingContext?.currentWindowGlobal?.getActor(
+        "AIChatContent"
+      );
+    if (!actor) {
+      throw new Error("AIChatContent actor is not available for the sidebar.");
+    }
+    return actor.getMessages();
   },
 };
 
