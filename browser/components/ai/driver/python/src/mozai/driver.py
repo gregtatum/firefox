@@ -187,6 +187,10 @@ class AIDriver:
         """Start a new Smart Window conversation and make it the current one."""
         return self._send("init_conversation")
 
+    def login_fxa(self, email: str, uid: str, session_token: str) -> dict[str, Any]:
+        """Login to an existing Firefox Account using a session token."""
+        return self._send("login_fxa", email, uid, session_token)
+
     def open_sidebar(self) -> dict[str, Any]:
         """Open the real Smart Window sidebar on the current tab."""
         return self._send("open_sidebar")

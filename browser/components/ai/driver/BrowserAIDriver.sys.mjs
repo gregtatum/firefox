@@ -33,6 +33,7 @@ const lazy = XPCOMUtils.declareLazy({
     "moz-src:///browser/components/aiwindow/ui/modules/AIWindowUI.sys.mjs",
   AIWindow:
     "moz-src:///browser/components/aiwindow/ui/modules/AIWindow.sys.mjs",
+  getFxAccountsSingleton: "resource://gre/modules/FxAccounts.sys.mjs",
   setTimeout: "resource://gre/modules/Timer.sys.mjs",
   clearTimeout: "resource://gre/modules/Timer.sys.mjs",
 });
@@ -181,6 +182,40 @@ export const commands = {
     const conversation = new lazy.ChatConversation(/** @type {any} */ ({}));
     ctx.sessions.set(CURRENT_CONVERSATION, conversation);
     return { ok: true, conversationId: conversation.id };
+  },
+
+  /**
+   * Sign in to an existing Mozilla account using an already-obtained FxA session.
+   *
+   * @param {DriverContext} _ctx
+   * @param {string} email
+   * @param {string} uid
+   * @param {string} sessionToken
+   */
+  async login_fxa(_ctx, email, uid, sessionToken) {
+    if (!email || !uid || !sessionToken) {
+      throw new Error(
+        "login_fxa requires a non-empty email, uid, and sessionToken."
+      );
+    }
+    const fxa = lazy.getFxAccountsSingleton();
+    await fxa._internal.setSignedInUser({
+      email,
+      uid,
+      sessionToken,
+      verified: true,
+    });
+
+    const originalGetOAuthToken = fxa.getOAuthToken.bind(fxa);
+    fxa.getOAuthToken = async options => {
+      const key = Services.prefs.getStringPref(
+        "browser.smartwindow.apiKey",
+        ""
+      );
+      return key || originalGetOAuthToken(options);
+    };
+
+    return { ok: true };
   },
 
   /**
