@@ -33,6 +33,7 @@ const lazy = XPCOMUtils.declareLazy({
     "moz-src:///browser/components/aiwindow/ui/modules/AIWindowUI.sys.mjs",
   AIWindow:
     "moz-src:///browser/components/aiwindow/ui/modules/AIWindow.sys.mjs",
+  Chat: "moz-src:///browser/components/aiwindow/models/Chat.sys.mjs",
   getFxAccountsSingleton: "resource://gre/modules/FxAccounts.sys.mjs",
   setTimeout: "resource://gre/modules/Timer.sys.mjs",
   clearTimeout: "resource://gre/modules/Timer.sys.mjs",
@@ -336,6 +337,18 @@ export const commands = {
       throw new Error("AIChatContent actor is not available for the sidebar.");
     }
     return actor.getMessages();
+  },
+
+  /**
+   * Return the token usage LiteLLM/MLPA reported for the most recently
+   * completed chat turn, or null if no turn has completed yet or the
+   * response omitted usage.
+   *
+   * @param {DriverContext} _ctx
+   * @returns {{ usage: {prompt_tokens: number, completion_tokens: number, total_tokens: number} | null }}
+   */
+  get_last_usage(_ctx) {
+    return { usage: lazy.Chat.lastUsage ?? null };
   },
 };
 

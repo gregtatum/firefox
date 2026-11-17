@@ -94,6 +94,35 @@ add_task(async function test_sidebar_chat_turn_e2e() {
   }
 });
 
+add_task(async function test_get_last_usage_returns_the_turns_token_counts() {
+  const signInStub = sinon.stub(AuthProvider, "maybeSignIn").resolves(true);
+  const mockEngineManager = new MockEngineManager();
+
+  try {
+    await handleMessage("open_sidebar");
+    await handleMessage("submit_chat_turn", "What is the capital of France?");
+    await mockEngineManager.respondTo({
+      purpose: PURPOSES.CHAT,
+      response: {
+        text: "Paris.",
+        tokens: null,
+        isPrompt: false,
+        usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+      },
+    });
+    await handleMessage("wait_for_turn_complete");
+
+    const { usage } = await handleMessage("get_last_usage");
+    is(usage.prompt_tokens, 10);
+    is(usage.completion_tokens, 5);
+    is(usage.total_tokens, 15);
+  } finally {
+    await mockEngineManager.cleanupMocks();
+    signInStub.restore();
+    AIWindowUI.closeSidebar(window);
+  }
+});
+
 add_task(async function test_submit_chat_turn_sends_current_tab_context() {
   const signInStub = sinon.stub(AuthProvider, "maybeSignIn").resolves(true);
   const mockEngineManager = new MockEngineManager();

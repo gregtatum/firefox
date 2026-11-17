@@ -212,6 +212,11 @@ class AIDriver:
         """Read back the chat turns rendered in the sidebar, as the user sees them."""
         return self._send("get_rendered_messages")
 
+    def get_last_usage(self) -> dict[str, Any]:
+        """Return {"usage": {...}} for the most recently completed chat turn, or
+        {"usage": None} if none has completed yet or the response omitted usage."""
+        return self._send("get_last_usage")
+
     def quit(self) -> None:
         """Exit Firefox at the end of a session."""
         self.driver.quit()
