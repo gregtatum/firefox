@@ -18,6 +18,9 @@ const { PURPOSES } = ChromeUtils.importESModule(
 const { AIWindowUI } = ChromeUtils.importESModule(
   "moz-src:///browser/components/aiwindow/ui/modules/AIWindowUI.sys.mjs"
 );
+const { GET_OPEN_TABS } = ChromeUtils.importESModule(
+  "moz-src:///browser/components/aiwindow/models/Tools.sys.mjs"
+);
 const { IntentClassifier } = ChromeUtils.importESModule(
   "moz-src:///browser/components/aiwindow/models/IntentClassifier.sys.mjs"
 );
@@ -159,6 +162,74 @@ add_task(async function test_submit_chat_turn_sends_current_tab_context() {
 
     respond({ text: "Done.", tokens: null, isPrompt: false });
     await handleMessage("wait_for_turn_complete");
+  } finally {
+    await mockEngineManager.cleanupMocks();
+    signInStub.restore();
+    AIWindowUI.closeSidebar(window);
+  }
+});
+
+add_task(async function test_get_last_turn_messages_includes_tool_calls() {
+  const signInStub = sinon.stub(AuthProvider, "maybeSignIn").resolves(true);
+  const mockEngineManager = new MockEngineManager();
+
+  try {
+    await handleMessage("open_sidebar");
+    await handleMessage("submit_chat_turn", "What tabs do I have open?");
+
+    const toolCallId = await mockEngineManager.respondToWithToolCall({
+      toolName: GET_OPEN_TABS,
+      toolParams: {},
+    });
+    await mockEngineManager.respondTo({
+      purpose: PURPOSES.CHAT,
+      response: "You have 0 tabs open.",
+    });
+    await handleMessage("wait_for_turn_complete");
+
+    const { messages } = await handleMessage("get_last_turn_messages");
+
+    is(messages[0]?.role, "user", "The turn starts with the user's message.");
+    is(
+      messages[0]?.content,
+      "What tabs do I have open?",
+      "The user message matches what was submitted."
+    );
+
+    const toolCallMessage = messages.find(
+      message => message.role === "assistant" && message.tool_calls
+    );
+    ok(toolCallMessage, "An assistant message requested a tool call.");
+    is(
+      toolCallMessage.tool_calls[0].function.name,
+      GET_OPEN_TABS,
+      "The tool call names the tool the mocked model asked for."
+    );
+    is(
+      toolCallMessage.tool_calls[0].id,
+      toolCallId,
+      "The tool call id matches the one the mock assigned."
+    );
+
+    const toolResultMessage = messages.find(message => message.role === "tool");
+    ok(toolResultMessage, "The tool's result is included as a tool message.");
+    is(
+      toolResultMessage.tool_call_id,
+      toolCallId,
+      "The tool result is linked back to its tool call by id."
+    );
+    is(
+      toolResultMessage.name,
+      GET_OPEN_TABS,
+      "The tool result names the tool that produced it."
+    );
+
+    const finalMessage = messages[messages.length - 1];
+    is(finalMessage.role, "assistant", "The turn ends with the assistant.");
+    ok(
+      finalMessage.content.includes("0 tabs"),
+      "The final assistant message contains the mocked follow-up response."
+    );
   } finally {
     await mockEngineManager.cleanupMocks();
     signInStub.restore();
