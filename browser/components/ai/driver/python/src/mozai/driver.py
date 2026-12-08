@@ -63,6 +63,7 @@ class AIDriver:
         self.driver = AIDriver.setup_driver(headless, firefox_bin, log_firefox, prefs)
         self.bootstrap_js = _load_bootstrap_js()
         self._commands: set[str] | None = None
+        self._home_window_handle = self.driver.current_window_handle
 
         if check_version:
             self._check_version()
@@ -190,6 +191,20 @@ class AIDriver:
     def login_fxa(self, email: str, uid: str, session_token: str) -> dict[str, Any]:
         """Login to an existing Firefox Account using a session token."""
         return self._send("login_fxa", email, uid, session_token)
+
+    def new_tab(self, url: str) -> None:
+        """Open a new tab, navigate it to ``url``, and make it the active tab."""
+        self.driver.switch_to.new_window("tab")
+        logger.info("Loading page in new tab -> %s", url)
+        self.driver.get(url)
+        self._send("wait_for_page_ready")
+
+    def close_tab(self) -> None:
+        """Close the active tab opened by `new_tab` and return to the home tab."""
+        if self.driver.current_window_handle == self._home_window_handle:
+            raise RuntimeError("No tab opened by new_tab is active to close.")
+        self.driver.close()
+        self.driver.switch_to.window(self._home_window_handle)
 
     def open_sidebar(self) -> dict[str, Any]:
         """Open the real Smart Window sidebar on the current tab."""
