@@ -6,8 +6,12 @@
 
 /**
  * Ranks a page's text against a search query with BM25, the same ranking
- * function full text search engines use. Scoring itself is done by SQLite's
- * FTS5 extension in an in-memory, short-lived database, off the main thread.
+ * function full text search engines use, and picks which blocks of it to
+ * show for that query within a character budget. Scoring itself is done by
+ * SQLite's FTS5 extension in an in-memory, short-lived database, off the
+ * main thread.
+ *
+ * @import { TextBlock } from "./PageExtractor.d.ts"
  */
 
 const lazy = {};
@@ -218,4 +222,78 @@ export class PageIndex {
     await this.#db.close();
     await new Promise(resolve => this.#storage.asyncClose(resolve));
   }
+}
+
+/**
+ * @typedef {TextBlock & { heading: string | null }} HeadedBlock
+ */
+
+/**
+ * Labels each block with the text of its nearest preceding heading, for
+ * display, not for grouping or packing.
+ *
+ * @param {TextBlock[]} blocks
+ * @returns {HeadedBlock[]}
+ */
+export function withNearestHeading(blocks) {
+  let heading = null;
+  return blocks.map(block => {
+    const labeled = { ...block, heading: block.headingLevel ? null : heading };
+    if (block.headingLevel) {
+      heading = block.text;
+    }
+    return labeled;
+  });
+}
+
+/**
+ * Picks which blocks to show for a query: the best-scoring blocks and their
+ * immediate document-order neighbours, within a character budget.
+ *
+ * @param {TextBlock[]} blocks
+ * @param {number[]} scores - Aligned to blocks, such as from PageIndex.scores().
+ * @param {object} options
+ * @param {number} options.budget - Max total characters of selected blocks.
+ * @param {number} [options.neighbourSpan] - Blocks to also include on each
+ *   side of a hit, so a match isn't shown without its surrounding context.
+ * @returns {number[]} Indexes of the selected blocks, in document order.
+ */
+export function selectBlocks(blocks, scores, { budget, neighbourSpan = 1 }) {
+  const order = scores
+    .map((score, index) => ({ score, index }))
+    .filter(({ score }) => score > 0)
+    .sort((a, b) => b.score - a.score || a.index - b.index)
+    .map(({ index }) => index);
+
+  const selected = new Set();
+  const expanded = new Set();
+  let remaining = budget;
+  const take = index => {
+    if (index < 0 || index >= blocks.length || selected.has(index)) {
+      return false;
+    }
+    const length = blocks[index].text.length;
+    if (length > remaining) {
+      return false;
+    }
+    selected.add(index);
+    remaining -= length;
+    return true;
+  };
+
+  for (const index of order) {
+    if (remaining <= 0) {
+      break;
+    }
+    take(index);
+    if (selected.has(index) && !expanded.has(index)) {
+      expanded.add(index);
+      for (let offset = 1; offset <= neighbourSpan; offset++) {
+        take(index - offset);
+        take(index + offset);
+      }
+    }
+  }
+
+  return [...selected].sort((a, b) => a - b);
 }

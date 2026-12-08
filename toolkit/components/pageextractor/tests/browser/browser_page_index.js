@@ -4,14 +4,17 @@
 "use strict";
 
 /**
- * Tests for PageIndex, the BM25-over-SQLite-FTS5 ranking engine.
+ * Tests for PageIndex: the BM25-over-SQLite-FTS5 ranking engine, labeling
+ * blocks with their nearest heading, and picking which blocks to show for a
+ * query within a character budget.
  *
  * @import { PageIndex as PageIndexType } from "../../PageIndex.sys.mjs"
  */
 
-const { PageIndex, tokenize } = ChromeUtils.importESModule(
-  "moz-src:///toolkit/components/pageextractor/PageIndex.sys.mjs"
-);
+const { PageIndex, tokenize, withNearestHeading, selectBlocks } =
+  ChromeUtils.importESModule(
+    "moz-src:///toolkit/components/pageextractor/PageIndex.sys.mjs"
+  );
 
 // A small, realistic support-article fixture: four paragraphs on different
 // topics, each written as real sentences rather than placeholder words, so
@@ -176,3 +179,162 @@ add_task(async function test_page_index_close_does_not_leak_connections() {
     "Repeated create/close cycles complete without leaking a connection."
   );
 });
+
+/**
+ * Extracts real TextBlocks from a small realistic help-article page: a few
+ * headed sections, each with a handful of real-sentence body paragraphs.
+ *
+ * @returns {Promise<import("../../PageExtractor.d.ts").TextBlock[]>}
+ */
+async function getHelpArticleBlocks() {
+  const { html } = await MLTestUtils.serveHTMLInTab({ browser: gBrowser });
+  const { getPageExtractor, cleanup } = await html`
+    <article>
+      <h1>Help Center</h1>
+      <h2>Shipping</h2>
+      <p>Orders ship within two business days.</p>
+      <p>Standard shipping takes five to seven days.</p>
+      <p>Expedited shipping arrives in one to two days for an extra fee.</p>
+      <h2>Returns</h2>
+      <p>
+        You can return an unused item within thirty days of delivery for a full
+        refund.
+      </p>
+      <p>Start a return from your order history page.</p>
+      <p>Print the prepaid shipping label we email you.</p>
+      <h2>Warranty</h2>
+      <p>Every product includes a one year limited warranty.</p>
+    </article>
+  `;
+  const { blocks } = await getPageExtractor().getText({ includeBlocks: true });
+  await cleanup();
+  return blocks;
+}
+
+add_task(async function test_with_nearest_heading_labels_each_block() {
+  const blocks = await getHelpArticleBlocks();
+  const labeled = withNearestHeading(blocks);
+  Assert.deepEqual(
+    labeled.map(({ text, heading }) => ({ text, heading })),
+    [
+      { text: "Help Center", heading: null },
+      { text: "Shipping", heading: null },
+      { text: "Orders ship within two business days.", heading: "Shipping" },
+      {
+        text: "Standard shipping takes five to seven days.",
+        heading: "Shipping",
+      },
+      {
+        text: "Expedited shipping arrives in one to two days for an extra fee.",
+        heading: "Shipping",
+      },
+      { text: "Returns", heading: null },
+      {
+        text: "You can return an unused item within thirty days of delivery for a full refund.",
+        heading: "Returns",
+      },
+      {
+        text: "Start a return from your order history page.",
+        heading: "Returns",
+      },
+      {
+        text: "Print the prepaid shipping label we email you.",
+        heading: "Returns",
+      },
+      { text: "Warranty", heading: null },
+      {
+        text: "Every product includes a one year limited warranty.",
+        heading: "Warranty",
+      },
+    ],
+    "Each block is labeled with the text of its nearest preceding heading, " +
+      "and a heading block is not labeled with itself."
+  );
+});
+
+add_task(async function test_select_blocks_picks_the_match_and_neighbours() {
+  const blocks = await getHelpArticleBlocks();
+  const index = await PageIndex.create(blocks.map(block => block.text));
+  try {
+    const scores = await index.scores(tokenize("how do I return an item"));
+    // A budget just large enough for the matching block and its immediate
+    // neighbours, and nothing more.
+    const selected = selectBlocks(blocks, scores, {
+      budget: 150,
+      neighbourSpan: 1,
+    }).map(i => blocks[i].text);
+    Assert.deepEqual(
+      selected,
+      [
+        "Returns",
+        "You can return an unused item within thirty days of delivery for a full refund.",
+        "Start a return from your order history page.",
+      ],
+      "The best-matching block and its document-order neighbours are " +
+        "selected, in document order, and nothing from the unrelated " +
+        "shipping or warranty sections is pulled in."
+    );
+  } finally {
+    await index.close();
+  }
+});
+
+add_task(async function test_select_blocks_respects_a_tight_budget() {
+  const blocks = await getHelpArticleBlocks();
+  const index = await PageIndex.create(blocks.map(block => block.text));
+  try {
+    const scores = await index.scores(tokenize("how do I return an item"));
+    const budget = 10;
+    const selected = selectBlocks(blocks, scores, { budget });
+    const totalLength = selected.reduce(
+      (sum, i) => sum + blocks[i].text.length,
+      0
+    );
+    Assert.lessOrEqual(
+      totalLength,
+      budget,
+      `Selected blocks (${totalLength} characters) fit within the budget (${budget}).`
+    );
+    Assert.lessOrEqual(
+      selected.length,
+      1,
+      "A tight budget selects at most one block."
+    );
+  } finally {
+    await index.close();
+  }
+});
+
+add_task(async function test_select_blocks_returns_nothing_for_no_match() {
+  const blocks = await getHelpArticleBlocks();
+  const index = await PageIndex.create(blocks.map(block => block.text));
+  try {
+    const scores = await index.scores(tokenize("xylophone quokka"));
+    const selected = selectBlocks(blocks, scores, { budget: 1000 });
+    Assert.deepEqual(
+      selected,
+      [],
+      "A query matching nothing on the page selects no blocks, rather " +
+        "than filling the budget with unrelated content."
+    );
+  } finally {
+    await index.close();
+  }
+});
+
+add_task(
+  async function test_select_blocks_expands_neighbours_of_adjacent_hits() {
+    const blocks = await getHelpArticleBlocks();
+    const scores = blocks.map((_, i) => (i === 0 || i === 1 ? 1 : 0));
+    const selected = selectBlocks(blocks, scores, {
+      budget: 1000,
+      neighbourSpan: 1,
+    }).map(i => blocks[i].text);
+    Assert.deepEqual(
+      selected,
+      ["Help Center", "Shipping", "Orders ship within two business days."],
+      "Both adjacent hits get their own neighbours expanded, not just the " +
+        "first one processed."
+    );
+  }
+);
