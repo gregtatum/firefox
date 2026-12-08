@@ -30,6 +30,8 @@ support-files = [
 
 ["browser_page_extractor_markers.js"]
 
+["browser_page_index.js"]
+
 ["browser_page_metadata.js"]
 
 ["browser_page_structured_metadata.js"]
