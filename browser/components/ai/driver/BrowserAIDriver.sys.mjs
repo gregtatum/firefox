@@ -353,6 +353,17 @@ export const commands = {
   },
 
   /**
+   * Return the tool definitions offered to the model for the most recently
+   * sent request, or an empty list if no request has gone out yet.
+   *
+   * @param {DriverContext} _ctx
+   * @returns {{ tools: object[] }}
+   */
+  get_last_tools(_ctx) {
+    return { tools: lazy.Chat.lastTools ?? [] };
+  },
+
+  /**
    * Return the most recent chat turn in OpenAI chat-completions format, or an
    * empty list if no turn has happened yet.
    *
@@ -372,6 +383,24 @@ export const commands = {
     return {
       messages: lastUserIndex === -1 ? [] : messages.slice(lastUserIndex),
     };
+  },
+
+  /**
+   * Return the active conversation's system prompt, or null if it has none
+   * yet.
+   *
+   * @param {DriverContext} _ctx
+   * @returns {Promise<{ systemPrompt: string | null }>}
+   */
+  async get_system_prompt(_ctx) {
+    const aiWindowElement = await getOpenAIWindowElement();
+    const conversation = aiWindowElement.conversation;
+    if (!conversation) {
+      throw new Error("No conversation is active for the sidebar.");
+    }
+    const messages = conversation.getMessagesInChatCompletionsFormat();
+    const systemMessage = messages.find(message => message.role === "system");
+    return { systemPrompt: systemMessage ? systemMessage.content : null };
   },
 
   /**

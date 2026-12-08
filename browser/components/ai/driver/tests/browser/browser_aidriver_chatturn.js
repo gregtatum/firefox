@@ -28,6 +28,11 @@ const { IntentClassifier } = ChromeUtils.importESModule(
 const { handleMessage } = ChromeUtils.importESModule(
   "moz-src:///browser/components/ai/driver/BrowserAIDriver.sys.mjs"
 );
+const { _setLoadPromptForTesting } = ChromeUtils.importESModule(
+  "moz-src:///browser/components/aiwindow/ui/modules/ChatConversation.sys.mjs"
+);
+
+const TEST_SYSTEM_PROMPT = "Test system prompt.";
 
 add_setup(async function () {
   await SpecialPowers.pushPrefEnv({
@@ -41,8 +46,10 @@ add_setup(async function () {
       ];
     },
   });
+  _setLoadPromptForTesting(async () => TEST_SYSTEM_PROMPT);
   registerCleanupFunction(() => {
     IntentClassifier._createEngine.restore();
+    _setLoadPromptForTesting(null);
   });
 });
 
@@ -229,6 +236,85 @@ add_task(async function test_get_last_turn_messages_includes_tool_calls() {
     ok(
       finalMessage.content.includes("0 tabs"),
       "The final assistant message contains the mocked follow-up response."
+    );
+  } finally {
+    await mockEngineManager.cleanupMocks();
+    signInStub.restore();
+    AIWindowUI.closeSidebar(window);
+  }
+});
+
+add_task(
+  async function test_get_system_prompt_returns_the_real_system_message() {
+    const signInStub = sinon.stub(AuthProvider, "maybeSignIn").resolves(true);
+    const mockEngineManager = new MockEngineManager();
+
+    try {
+      await handleMessage("open_sidebar");
+      await handleMessage(
+        "submit_chat_turn",
+        "What is the answer to everything?"
+      );
+      await mockEngineManager.respondTo({
+        purpose: PURPOSES.CHAT,
+        response: "The answer is 42.",
+      });
+      await handleMessage("wait_for_turn_complete");
+
+      const { systemPrompt } = await handleMessage("get_system_prompt");
+      is(systemPrompt, TEST_SYSTEM_PROMPT, "The system message was returned.");
+
+      const rendered = await handleMessage("get_rendered_messages");
+      ok(
+        !rendered.some(message => message.role === "system"),
+        "The system prompt is not rendered in the sidebar."
+      );
+    } finally {
+      await mockEngineManager.cleanupMocks();
+      signInStub.restore();
+      AIWindowUI.closeSidebar(window);
+    }
+  }
+);
+
+add_task(async function test_get_system_prompt_is_null_before_any_turn() {
+  await handleMessage("open_sidebar");
+  try {
+    const { systemPrompt } = await handleMessage("get_system_prompt");
+    is(systemPrompt, null, "No turn has been submitted yet.");
+  } finally {
+    AIWindowUI.closeSidebar(window);
+  }
+});
+
+add_task(async function test_get_last_tools_returns_the_offered_tool_schemas() {
+  const signInStub = sinon.stub(AuthProvider, "maybeSignIn").resolves(true);
+  const mockEngineManager = new MockEngineManager();
+
+  try {
+    await handleMessage("open_sidebar");
+    await handleMessage("submit_chat_turn", "What tabs do I have open?");
+
+    await mockEngineManager.respondToWithToolCall({
+      toolName: GET_OPEN_TABS,
+      toolParams: {},
+    });
+    await mockEngineManager.respondTo({
+      purpose: PURPOSES.CHAT,
+      response: "You have 0 tabs open.",
+    });
+    await handleMessage("wait_for_turn_complete");
+
+    const { tools } = await handleMessage("get_last_tools");
+    ok(Array.isArray(tools) && !!tools.length, "Tools were returned.");
+    const openTabsTool = tools.find(
+      tool => tool.function?.name === GET_OPEN_TABS
+    );
+    ok(openTabsTool, "The offered tools include the one called.");
+    Assert.strictEqual(
+      typeof openTabsTool.function.parameters,
+      "object",
+      "The tool has a function-calling schema."
     );
   } finally {
     await mockEngineManager.cleanupMocks();

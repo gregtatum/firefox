@@ -521,6 +521,7 @@ function getToolUIArgs(toolName, toolParams) {
 
 Object.assign(Chat, {
   lastUsage: null,
+  lastTools: null,
 
   /* eslint-disable complexity -- TODO Bug 2075083 - complexity 58/54 over limit */
   /**
@@ -590,12 +591,14 @@ Object.assign(Chat, {
 
     const streamModelResponse = () => {
       const snapshot = conversation.compactChatCompletions();
+      const tools = chatToolsConfig;
+      this.lastTools = tools;
 
       const stream = conversation.runWithGenerator({
         streamOptions: { enabled: true },
         token,
         chatId: conversation.id,
-        tools: chatToolsConfig,
+        tools,
         args: snapshot,
         inferenceParams: { tool_choice: mustAnswer ? "none" : "auto" },
         signal,

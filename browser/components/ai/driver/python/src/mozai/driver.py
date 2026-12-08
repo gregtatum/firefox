@@ -223,6 +223,16 @@ class AIDriver:
         (text, tool_calls, and tool results), or [] if no turn has completed yet."""
         return self._send("get_last_turn_messages")["messages"]
 
+    def get_last_tools(self) -> list[dict[str, Any]]:
+        """Return the tool definitions offered to the model for the most
+        recently sent request, or [] if no request has gone out yet."""
+        return self._send("get_last_tools")["tools"]
+
+    def get_system_prompt(self) -> str | None:
+        """Return the active conversation's system prompt, or None if it has
+        no system message yet."""
+        return self._send("get_system_prompt")["systemPrompt"]
+
     def is_profiler_active(self) -> bool:
         """Whether the Gecko Profiler is currently recording."""
         return bool(self._send("is_profiler_active")["active"])
