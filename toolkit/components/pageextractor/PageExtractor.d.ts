@@ -35,7 +35,17 @@ export type GetTextOptions = Partial<{
   // keep their text but lose their target, and whitespace within a block
   // collapses to single spaces. Paragraph breaks between blocks are preserved.
   useSimpleText: boolean;
+  // Also return the extracted text split into the blocks it was built from.
+  includeBlocks: boolean;
 }>;
+
+// One DOM block (such as a paragraph, list item or heading) as extracted
+// from the page, in document order.
+export type TextBlock = {
+  text: string;
+  // 1-6 when the block is a heading, otherwise 0.
+  headingLevel: number;
+};
 
 export type CanvasSnapshot = {
   blob: Blob;
@@ -48,12 +58,17 @@ export type DOMExtractionResult = {
   links: string[];
   canvases: HTMLCanvasElement[];
   siteStrategy: string | null;
+  // Null unless GetTextOptions.includeBlocks is set.
+  blocks: TextBlock[] | null;
 };
 
 export type ExtractionResult = {
   text: string;
   links: string[];
   canvasSnapshots: CanvasSnapshot[];
+  // Null unless GetTextOptions.includeBlocks is set and the text comes
+  // from the DOM walk.
+  blocks: TextBlock[] | null;
 };
 
 export type ExtractionStrategy = Partial<{

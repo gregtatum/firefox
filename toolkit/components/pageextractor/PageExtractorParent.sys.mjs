@@ -267,7 +267,7 @@ export class PageExtractorParent extends JSWindowActorParent {
           status: text ? "success" : "empty",
           textLength: text.length,
         });
-        return { text, links: [], canvasSnapshots: [] };
+        return { text, links: [], canvasSnapshots: [], blocks: null };
       }
     );
   }

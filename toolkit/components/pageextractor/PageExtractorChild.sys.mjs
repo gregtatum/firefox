@@ -533,7 +533,7 @@ export class PageExtractorChild extends JSWindowActorChild {
               linkCount: links.length,
               canvasCount: 0,
             });
-            return { text, links, canvasSnapshots: [] };
+            return { text, links, canvasSnapshots: [], blocks: null };
           }
         }
 
@@ -640,6 +640,7 @@ export class PageExtractorChild extends JSWindowActorChild {
           }
         );
         const { text, links, canvases } = extraction;
+        let { blocks } = extraction;
         if (extraction.siteStrategy) {
           event.addData({ siteStrategy: extraction.siteStrategy });
         }
@@ -668,6 +669,9 @@ export class PageExtractorChild extends JSWindowActorChild {
           strategy = youtube.replacesContent
             ? "youtube-transcript"
             : "youtube-dom";
+          // The blocks describe the DOM walk's text, which a replaced
+          // transcript no longer matches.
+          blocks = null;
           event.addData({ strategy });
         }
 
@@ -680,7 +684,12 @@ export class PageExtractorChild extends JSWindowActorChild {
           linkCount: links.length,
           canvasCount: canvasSnapshots.length,
         });
-        return { text: finalText, links, canvasSnapshots };
+        return {
+          text: finalText,
+          links,
+          canvasSnapshots,
+          blocks: blocks ?? null,
+        };
       }
     );
   }

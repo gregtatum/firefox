@@ -9,7 +9,7 @@
  */
 
 /**
- * @import { GetTextOptions, DOMExtractionResult, ExtractionStrategy } from './PageExtractor.d.ts'
+ * @import { GetTextOptions, DOMExtractionResult, ExtractionStrategy, TextBlock } from './PageExtractor.d.ts'
  */
 
 import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
@@ -102,6 +102,13 @@ class ExtractionContext {
   #linkTargetAdjustment = 0;
 
   /**
+   * The extracted blocks, only collected when the includeBlocks option is set.
+   *
+   * @type {TextBlock[] | null}
+   */
+  #blocks = null;
+
+  /**
    * @type {Set<string>}
    */
   #links = new Set();
@@ -141,6 +148,9 @@ class ExtractionContext {
    */
   constructor(document, options) {
     this.#options = options;
+    if (options.includeBlocks) {
+      this.#blocks = [];
+    }
     this.#minCanvasSize = options.minCanvasSize ?? 50;
     this.#maxCanvasCount = options.includeCanvasSnapshots
       ? (options.maxCanvasCount ?? 10)
@@ -194,6 +204,13 @@ class ExtractionContext {
    */
   get textContent() {
     return this.#textContent;
+  }
+
+  /**
+   * @returns {TextBlock[] | null}
+   */
+  get blocks() {
+    return this.#blocks;
   }
 
   /**
@@ -507,6 +524,12 @@ class ExtractionContext {
         // automatically get collapsed.
         this.#textContent = collapseWhitespace(innerText, this.#textContent);
       }
+      this.#blocks?.push({
+        text: node.documentGlobal
+          ? innerText
+          : innerText.replace(WHITESPACE_REGEX, " "),
+        headingLevel: getHeadingLevel(node),
+      });
     }
   }
 
@@ -755,6 +778,7 @@ export function extractTextFromDOM(document, rootNode, options) {
     links: context.links,
     canvases: context.canvases,
     siteStrategy: context.siteStrategy,
+    blocks: context.blocks,
   };
 }
 
@@ -1305,6 +1329,26 @@ function getIsBlockLike(node) {
   const style = documentGlobal.getComputedStyle(element) ?? { display: null };
 
   return style.display !== "inline" && style.display !== "none";
+}
+
+const ANY_HEADING_SELECTOR = "h1, h2, h3, h4, h5, h6, [role=heading]";
+
+/**
+ * @param {Node} node
+ * @returns {number} The heading level of the node or its closest heading
+ *   ancestor, or 0 when it isn't part of a heading.
+ */
+function getHeadingLevel(node) {
+  const element = asElement(node) ?? node.parentElement;
+  const heading = element?.closest(ANY_HEADING_SELECTOR);
+  if (!heading) {
+    return 0;
+  }
+  if (heading.getAttribute("role") == "heading") {
+    const level = parseInt(heading.getAttribute("aria-level"), 10);
+    return level >= 1 && level <= 6 ? level : 2;
+  }
+  return Number(heading.tagName[1]);
 }
 
 /**
