@@ -29,6 +29,8 @@ const lazy = XPCOMUtils.declareLazy({
   BrowserWindowTracker: "resource:///modules/BrowserWindowTracker.sys.mjs",
   ChatConversation:
     "moz-src:///browser/components/aiwindow/ui/modules/ChatConversation.sys.mjs",
+  _setLoadPromptForTesting:
+    "moz-src:///browser/components/aiwindow/ui/modules/ChatConversation.sys.mjs",
   AIWindowUI:
     "moz-src:///browser/components/aiwindow/ui/modules/AIWindowUI.sys.mjs",
   AIWindow:
@@ -401,6 +403,19 @@ export const commands = {
     const messages = conversation.getMessagesInChatCompletionsFormat();
     const systemMessage = messages.find(message => message.role === "system");
     return { systemPrompt: systemMessage ? systemMessage.content : null };
+  },
+
+  /**
+   * Override the system prompt for new conversations. Must be set before
+   * the first `submit_chat_turn`.
+   *
+   * @param {DriverContext} _ctx
+   * @param {string | null} text - Override text, or null to restore.
+   * @returns {{}}
+   */
+  set_system_prompt_override(_ctx, text) {
+    lazy._setLoadPromptForTesting(text === null ? null : async () => text);
+    return {};
   },
 
   /**

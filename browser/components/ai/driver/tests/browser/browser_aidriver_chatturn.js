@@ -287,6 +287,34 @@ add_task(async function test_get_system_prompt_is_null_before_any_turn() {
   }
 });
 
+add_task(
+  async function test_set_system_prompt_override_replaces_the_real_prompt() {
+    const signInStub = sinon.stub(AuthProvider, "maybeSignIn").resolves(true);
+    const mockEngineManager = new MockEngineManager();
+    const overrideText =
+      "You are a helpful assistant. Answer every question concisely.";
+
+    try {
+      await handleMessage("set_system_prompt_override", overrideText);
+      await handleMessage("open_sidebar");
+      await handleMessage("submit_chat_turn", "What is the capital of Spain?");
+      await mockEngineManager.respondTo({
+        purpose: PURPOSES.CHAT,
+        response: "Madrid.",
+      });
+      await handleMessage("wait_for_turn_complete");
+
+      const { systemPrompt } = await handleMessage("get_system_prompt");
+      is(systemPrompt, overrideText, "The override text replaced the prompt.");
+    } finally {
+      await mockEngineManager.cleanupMocks();
+      signInStub.restore();
+      AIWindowUI.closeSidebar(window);
+      await handleMessage("set_system_prompt_override", TEST_SYSTEM_PROMPT);
+    }
+  }
+);
+
 add_task(async function test_get_last_tools_returns_the_offered_tool_schemas() {
   const signInStub = sinon.stub(AuthProvider, "maybeSignIn").resolves(true);
   const mockEngineManager = new MockEngineManager();
