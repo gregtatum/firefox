@@ -297,3 +297,38 @@ export function selectBlocks(blocks, scores, { budget, neighbourSpan = 1 }) {
 
   return [...selected].sort((a, b) => a - b);
 }
+
+/**
+ * Picks which blocks to show without a query: the lead (text before the
+ * first heading) and the opening of each section, within a character
+ * budget. Reuses selectBlocks with every heading block scored 1 and
+ * everything else 0, since the lead itself would otherwise score 0 and
+ * never be picked, it is budgeted for and included separately.
+ *
+ * @param {TextBlock[]} blocks
+ * @param {object} options
+ * @param {number} options.budget - Max total characters of selected blocks.
+ * @returns {number[]} Indexes of the selected blocks, in document order.
+ */
+export function selectOverviewBlocks(blocks, { budget }) {
+  const firstHeading = blocks.findIndex(block => block.headingLevel);
+  const leadEnd = firstHeading < 0 ? blocks.length : firstHeading;
+
+  const lead = [];
+  let remaining = budget;
+  for (let i = 0; i < leadEnd; i++) {
+    if (blocks[i].text.length > remaining) {
+      break;
+    }
+    lead.push(i);
+    remaining -= blocks[i].text.length;
+  }
+
+  const headingScores = blocks.map(block => (block.headingLevel ? 1 : 0));
+  const sections = selectBlocks(blocks, headingScores, {
+    budget: remaining,
+    neighbourSpan: 1,
+  });
+
+  return [...new Set([...lead, ...sections])].sort((a, b) => a - b);
+}

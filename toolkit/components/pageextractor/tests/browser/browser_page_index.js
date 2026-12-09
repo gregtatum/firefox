@@ -11,10 +11,15 @@
  * @import { PageIndex as PageIndexType } from "../../PageIndex.sys.mjs"
  */
 
-const { PageIndex, tokenize, withNearestHeading, selectBlocks } =
-  ChromeUtils.importESModule(
-    "moz-src:///toolkit/components/pageextractor/PageIndex.sys.mjs"
-  );
+const {
+  PageIndex,
+  tokenize,
+  withNearestHeading,
+  selectBlocks,
+  selectOverviewBlocks,
+} = ChromeUtils.importESModule(
+  "moz-src:///toolkit/components/pageextractor/PageIndex.sys.mjs"
+);
 
 // A small, realistic support-article fixture: four paragraphs on different
 // topics, each written as real sentences rather than placeholder words, so
@@ -338,3 +343,63 @@ add_task(
     );
   }
 );
+
+/**
+ * Like getHelpArticleBlocks, but with an introductory paragraph before the
+ * first heading, to exercise selectOverviewBlocks' lead inclusion.
+ *
+ * @returns {Promise<import("../../PageExtractor.d.ts").TextBlock[]>}
+ */
+async function getArticleWithLeadBlocks() {
+  const { html } = await MLTestUtils.serveHTMLInTab({ browser: gBrowser });
+  const { getPageExtractor, cleanup } = await html`
+    <article>
+      <p>Welcome to our help center. Find answers to common questions below.</p>
+      <h1>Help Center</h1>
+      <h2>Shipping</h2>
+      <p>Orders ship within two business days.</p>
+      <h2>Returns</h2>
+      <p>You can return an unused item within thirty days of delivery.</p>
+    </article>
+  `;
+  const { blocks } = await getPageExtractor().getText({ includeBlocks: true });
+  await cleanup();
+  return blocks;
+}
+
+add_task(
+  async function test_select_overview_blocks_includes_lead_and_sections() {
+    const blocks = await getArticleWithLeadBlocks();
+    const selected = selectOverviewBlocks(blocks, { budget: 1000 }).map(
+      i => blocks[i].text
+    );
+    Assert.deepEqual(
+      selected,
+      [
+        "Welcome to our help center. Find answers to common questions below.",
+        "Help Center",
+        "Shipping",
+        "Orders ship within two business days.",
+        "Returns",
+        "You can return an unused item within thirty days of delivery.",
+      ],
+      "A generous budget includes the lead before the first heading, every " +
+        "heading, and the body text that opens each section."
+    );
+  }
+);
+
+add_task(async function test_select_overview_blocks_respects_a_tight_budget() {
+  const blocks = await getHelpArticleBlocks();
+  const budget = 20;
+  const selected = selectOverviewBlocks(blocks, { budget });
+  const totalLength = selected.reduce(
+    (sum, i) => sum + blocks[i].text.length,
+    0
+  );
+  Assert.lessOrEqual(
+    totalLength,
+    budget,
+    `Selected blocks (${totalLength} characters) fit within the budget (${budget}).`
+  );
+});
