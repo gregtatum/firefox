@@ -121,17 +121,16 @@ function viewOfSize(totalBytes) {
 }
 
 /**
- * @param {string} pageUrl
  * @returns {string} What the extractor reads from VIEW_MARKUP.
  */
-function viewText(pageUrl) {
+function viewText() {
   return [
-    `[Results](${pageUrl}#h.results)`,
-    `Quarterly report[\\[a\\]](${pageUrl}#cmnt1)`,
+    "[Results](#h.results)",
+    "Quarterly report[\\[a\\]](#cmnt1)",
     "Revenue grew by twenty percent, see the [full report](https://example.org/report).",
     "Results",
     "The team shipped three major features.",
-    `[\\[a\\]](${pageUrl}#cmnt_ref1)Can we add last quarter for comparison?`,
+    "[\\[a\\]](#cmnt_ref1)Can we add last quarter for comparison?",
   ].join("\n");
 }
 
@@ -175,7 +174,7 @@ add_task(async function test_reads_the_view() {
 
     is(
       result.text,
-      viewText(doc.pageUrl),
+      viewText(),
       "The document and its comments are read from the view instead of the editor interface."
     );
     Assert.deepEqual(
@@ -208,7 +207,7 @@ add_task(async function test_view_respects_text_options() {
 
     is(
       result.text,
-      `[Results](${doc.pageUrl}#h.results)`,
+      "[Results](#h.results)",
       "The caller's text options apply to the view, so extraction stops once the text is sufficient."
     );
   } finally {
@@ -222,11 +221,7 @@ add_task(async function test_page_cannot_see_the_request() {
     const result = await doc.getPageExtractor().getText({
       sourceUrl: doc.sourceUrl,
     });
-    is(
-      result.text,
-      viewText(doc.pageUrl),
-      "The document is read from the view."
-    );
+    is(result.text, viewText(), "The document is read from the view.");
 
     const pageSeen = await SpecialPowers.spawn(doc.browser, [], () =>
       content.performance
@@ -256,7 +251,7 @@ add_task(async function test_carries_page_params() {
 
     is(
       result.text,
-      viewText(doc.pageUrl),
+      viewText(),
       "A document under an account selector is read from its view."
     );
     Assert.deepEqual(
@@ -365,7 +360,7 @@ add_task(async function test_follows_same_origin_redirects() {
 
     is(
       result.text,
-      viewText(doc.pageUrl),
+      viewText(),
       "The view is read after a same-origin redirect."
     );
     Assert.deepEqual(
@@ -395,11 +390,7 @@ add_task(async function test_sends_the_tabs_cookies() {
       sourceUrl: doc.sourceUrl,
     });
 
-    is(
-      result.text,
-      viewText(doc.pageUrl),
-      "The document is read from the view."
-    );
+    is(result.text, viewText(), "The document is read from the view.");
     Assert.deepEqual(
       doc.viewCookies.map(cookies => cookies.split("; ").toSorted()),
       [["lax=1", "strict=1"]],

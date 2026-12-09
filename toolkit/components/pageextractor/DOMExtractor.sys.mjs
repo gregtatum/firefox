@@ -506,7 +506,10 @@ class ExtractionContext {
           (!selector || ancestorAnchor.querySelector(selector)) &&
           this.#isAnchorLabelBlock(element, ancestorAnchor)
         ) {
-          innerText = this.#markdownLink(innerText, ancestorAnchor.href);
+          innerText = this.#markdownLink(
+            innerText,
+            getMarkdownHref(ancestorAnchor)
+          );
           this.#linkedAnchors.add(ancestorAnchor);
         }
       }
@@ -658,7 +661,7 @@ class ExtractionContext {
 
     // An anchor formatted inline must not be wrapped again as a block anchor.
     this.#linkedAnchors.add(anchor);
-    return this.#markdownLink(linkText, href);
+    return this.#markdownLink(linkText, getMarkdownHref(anchor));
   }
 
   /**
@@ -831,6 +834,57 @@ const CONTENT_EXCLUDED_NODE_SELECTOR = [...CONTENT_EXCLUDED_TAGS].join(",");
  */
 function getShadowRoot(node) {
   return asElement(node)?.openOrClosedShadowRoot ?? null;
+}
+
+/**
+ * @type {string | null}
+ */
+let _baseURI = null;
+/**
+ * @type {URL | null}
+ */
+let _baseURL = null;
+
+/**
+ * Shortens a resolved anchor href down to its bare fragment ("#id") when it
+ * points back to the current page, so an in-page jump link (a table of
+ * contents entry, a footnote reference, etc.) doesn't repeat the page's own
+ * URL in the markdown output.
+ *
+ * @param {HTMLAnchorElement} anchor
+ * @returns {string}
+ */
+function getMarkdownHref(anchor) {
+  const href = anchor.href;
+  if (!href.includes("#")) {
+    // No hash is present.
+    return href;
+  }
+
+  const hrefUrl = URL.parse(href);
+  if (!hrefUrl) {
+    return href;
+  }
+
+  const baseURI = anchor.baseURI;
+  if (baseURI !== _baseURI) {
+    _baseURI = baseURI;
+    _baseURL = URL.parse(baseURI ?? "");
+  }
+
+  const isSamePage =
+    _baseURL &&
+    hrefUrl.origin === _baseURL.origin &&
+    hrefUrl.pathname === _baseURL.pathname &&
+    hrefUrl.search === _baseURL.search;
+
+  if (!isSamePage) {
+    return href;
+  }
+
+  // hrefUrl.hash is "" for an href that is just "#", so fall back to the
+  // literal marker instead of slicing the original string.
+  return hrefUrl.hash || "#";
 }
 
 /**

@@ -506,6 +506,75 @@ add_task(async function test_dom_extractor_empty_href() {
   await cleanup();
 });
 
+/**
+ * Check hash links that jump to sections within the same page. Only a href
+ * that resolves back to the current page's own URL is shortened to a bare
+ * fragment in the markdown text; the `links` array always keeps the full,
+ * resolved URL so it stays usable outside the page.
+ */
+add_task(async function test_dom_extractor_fragment_links() {
+  const { html } = await MLTestUtils.serveHTMLInTab({ browser: gBrowser });
+  const { getPageExtractor, cleanup, url } = await html`
+    <article>
+      <h1>Table of Contents</h1>
+      <p><a href="#section-1">Fragment Only</a></p>
+      <p><a href="#">Back to Top</a></p>
+      <p><a href="page.html#section-2">Relative Same Page</a></p>
+      <p><a href="/page.html#section-3">Absolute-Path Same Page</a></p>
+      <p><a id="script-link">Full URL Same Page</a></p>
+      <p><a href="other-page.html#section-4">Relative Other Page</a></p>
+      <p>
+        <a href="https://example.org/other-page#section-5"
+          >Absolute Other Page</a
+        >
+      </p>
+    </article>
+    <script>
+      document.getElementById("script-link").href =
+        location.href + "#section-6";
+    </script>
+  `;
+
+  const otherPageUrl = url.replace("page.html", "other-page.html");
+  const { text, links } = await getPageExtractor().getText();
+
+  const lines = text
+    .split("\n")
+    .map(line => line.trim())
+    .filter(line => !!line.length);
+
+  Assert.deepEqual(
+    lines,
+    [
+      "Table of Contents",
+      "[Fragment Only](#section-1)",
+      "[Back to Top](#)",
+      "[Relative Same Page](#section-2)",
+      "[Absolute-Path Same Page](#section-3)",
+      "[Full URL Same Page](#section-6)",
+      `[Relative Other Page](${otherPageUrl}#section-4)`,
+      "[Absolute Other Page](https://example.org/other-page#section-5)",
+    ],
+    "Only hrefs resolving to the current page's own URL are shortened to a bare fragment."
+  );
+
+  Assert.deepEqual(
+    links,
+    [
+      `${url}#section-1`,
+      `${url}#`,
+      `${url}#section-2`,
+      `${url}#section-3`,
+      `${url}#section-6`,
+      `${otherPageUrl}#section-4`,
+      "https://example.org/other-page#section-5",
+    ],
+    "The links array always reports the fully resolved URL, regardless of markdown shortening."
+  );
+
+  await cleanup();
+});
+
 // Original test case from Bug 1995618 - validates the core requirement
 add_task(async function test_dom_extractor_links() {
   const { html } = await MLTestUtils.serveHTMLInTab({ browser: gBrowser });
