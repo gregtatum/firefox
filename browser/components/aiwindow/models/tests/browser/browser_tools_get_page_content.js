@@ -242,3 +242,134 @@ add_task(async function test_unknown_url_token() {
     "The tokens the conversation knows are listed."
   );
 });
+
+/**
+ * A long multi-section article, padded with filler paragraphs so its
+ * extracted text exceeds GetPageContent.MAX_CHARACTERS and search/overview
+ * selection actually has to pick a subset of it. The filler text shares no
+ * words with the test queries below, so it only appears in a result via
+ * neighbour expansion, not by matching.
+ *
+ * @returns {string}
+ */
+function buildLongArticleHtml() {
+  const filler = count =>
+    Array.from(
+      { length: count },
+      (_, i) =>
+        `<p>Placeholder sentence number ${i + 1} for padding purposes, unrelated to the rest of this page.</p>`
+    ).join("\n");
+  return `
+    <!DOCTYPE html>
+    <html>
+    <head><meta charset="utf-8"><title>Help Center</title></head>
+    <body>
+      <article>
+        <h1>Help Center</h1>
+        <p>Welcome to our help center. Find answers to common questions below.</p>
+        <h2>Shipping</h2>
+        ${filler(60)}
+        <h2>Returns</h2>
+        <p>You can return an unused item within thirty days of delivery for a full refund.</p>
+        ${filler(60)}
+        <h2>Warranty</h2>
+        ${filler(60)}
+      </article>
+    </body>
+    </html>
+  `;
+}
+
+add_task(
+  async function test_get_page_content_search_mode_finds_the_relevant_section() {
+    await SpecialPowers.pushPrefEnv({
+      set: [
+        ["browser.smartwindow.pageContent.search.enabled", true],
+        ["browser.smartwindow.pageContent.overview.enabled", false],
+      ],
+    });
+
+    const { ChatConversation } = ChromeUtils.importESModule(
+      "moz-src:///browser/components/aiwindow/ui/modules/ChatConversation.sys.mjs"
+    );
+    const { url_list, GetPageContent, cleanup } =
+      await setupGetPageContentTests(buildLongArticleHtml());
+    const conversation = new ChatConversation({
+      title: "",
+      description: "",
+      pageUrl: new URL("https://example.com"),
+      pageMeta: {},
+    });
+
+    const [result] = await GetPageContent.getPageContent(
+      { url_list, query: "how do I return an item" },
+      conversation
+    );
+
+    ok(result.ok, "The read succeeded");
+    ok(
+      result.content.includes(
+        "You can return an unused item within thirty days of delivery for a full refund."
+      ),
+      `The returns section's key sentence is present: ${result.content}`
+    );
+    // The one block of document-order context before the "Returns" heading
+    // (its single-block "before" neighbour) happens to be the Shipping
+    // section's last filler paragraph, labeled "## Shipping" since it
+    // genuinely belongs there — expected, since neighbour expansion doesn't
+    // know about section boundaries. The warranty section, well away from
+    // the match, has no such boundary case and should be absent entirely.
+    ok(
+      !result.content.includes("Warranty"),
+      "The unrelated warranty section is not pulled in"
+    );
+
+    await cleanup();
+    await SpecialPowers.popPrefEnv();
+  }
+);
+
+add_task(
+  async function test_get_page_content_overview_mode_shows_every_section() {
+    await SpecialPowers.pushPrefEnv({
+      set: [
+        ["browser.smartwindow.pageContent.search.enabled", false],
+        ["browser.smartwindow.pageContent.overview.enabled", true],
+      ],
+    });
+
+    const { ChatConversation } = ChromeUtils.importESModule(
+      "moz-src:///browser/components/aiwindow/ui/modules/ChatConversation.sys.mjs"
+    );
+    const { url_list, GetPageContent, cleanup } =
+      await setupGetPageContentTests(buildLongArticleHtml());
+    const conversation = new ChatConversation({
+      title: "",
+      description: "",
+      pageUrl: new URL("https://example.com"),
+      pageMeta: {},
+    });
+
+    const [result] = await GetPageContent.getPageContent(
+      { url_list },
+      conversation
+    );
+
+    ok(result.ok, "The read succeeded");
+    ok(
+      result.content.includes(
+        "Welcome to our help center. Find answers to common questions below."
+      ),
+      "The lead before the first heading is included"
+    );
+    for (const heading of ["Shipping", "Returns", "Warranty"]) {
+      ok(
+        result.content.includes(heading),
+        `The ${heading} section heading is included: ${result.content}`
+      );
+    }
+
+    await cleanup();
+    await SpecialPowers.popPrefEnv();
+  }
+);

@@ -11,7 +11,7 @@
 /**
  * @import { ChatConversation } from "moz-src:///browser/components/aiwindow/ui/modules/ChatConversation.sys.mjs"
  * @import { TraceId } from "moz-src:///toolkit/components/pageextractor/PageExtractorEvents.sys.mjs"
- * @import { StructuredMetadata } from "moz-src:///toolkit/components/pageextractor/PageExtractor.d.ts"
+ * @import { StructuredMetadata, TextBlock } from "moz-src:///toolkit/components/pageextractor/PageExtractor.d.ts"
  * @import { AITabContext, AITabResult } from "moz-src:///browser/components/aiwindow/models/aitab/AITab.sys.mjs"
  */
 
@@ -62,6 +62,13 @@ const lazy = XPCOMUtils.declareLazy({
     "moz-src:///browser/components/aiwindow/models/SmartWindowNavigationInfo.sys.mjs",
   ToolUITelemetry:
     "moz-src:///browser/components/aiwindow/ui/modules/ToolUITelemetry.sys.mjs",
+  PageIndex: "moz-src:///toolkit/components/pageextractor/PageIndex.sys.mjs",
+  tokenize: "moz-src:///toolkit/components/pageextractor/PageIndex.sys.mjs",
+  withNearestHeading:
+    "moz-src:///toolkit/components/pageextractor/PageIndex.sys.mjs",
+  selectBlocks: "moz-src:///toolkit/components/pageextractor/PageIndex.sys.mjs",
+  selectOverviewBlocks:
+    "moz-src:///toolkit/components/pageextractor/PageIndex.sys.mjs",
   // @todo Bug 2009194
   // PageDataService:
   //   "moz-src:///browser/components/pagedata/PageDataService.sys.mjs",
@@ -315,6 +322,142 @@ export function searchTheWebToolConfig() {
     default:
       return null;
   }
+}
+
+export const PAGE_CONTENT_SEARCH_PREF =
+  "browser.smartwindow.pageContent.search.enabled";
+export const PAGE_CONTENT_OVERVIEW_PREF =
+  "browser.smartwindow.pageContent.overview.enabled";
+
+/**
+ * How get_page_content handles a page longer than its character budget.
+ * Staged as two independently pref-gated capabilities: search ranks the
+ * page against a query, overview shows its lead and section openings
+ * without one. Either, both, or neither can be enabled.
+ *
+ * @enum {string}
+ */
+export const GET_PAGE_CONTENT_MODE = Object.freeze({
+  PLAIN: "plain",
+  SEARCH: "search",
+  OVERVIEW: "overview",
+  SEARCH_AND_OVERVIEW: "search-and-overview",
+});
+
+/**
+ * @returns {GET_PAGE_CONTENT_MODE}
+ */
+export function selectGetPageContentMode() {
+  const search = Services.prefs.getBoolPref(PAGE_CONTENT_SEARCH_PREF, false);
+  const overview = Services.prefs.getBoolPref(
+    PAGE_CONTENT_OVERVIEW_PREF,
+    false
+  );
+  if (search && overview) {
+    return GET_PAGE_CONTENT_MODE.SEARCH_AND_OVERVIEW;
+  }
+  if (search) {
+    return GET_PAGE_CONTENT_MODE.SEARCH;
+  }
+  if (overview) {
+    return GET_PAGE_CONTENT_MODE.OVERVIEW;
+  }
+  return GET_PAGE_CONTENT_MODE.PLAIN;
+}
+
+const GET_PAGE_CONTENT_BASE_DESCRIPTION =
+  "Retrieve cleaned text content of all the provided browser page URL Tokens in the list.";
+
+const GET_PAGE_CONTENT_URL_LIST_PROPERTY = {
+  type: "array",
+  items: {
+    type: "string",
+    description:
+      "A URL token that appeared in the conversation, formatted as §url_token: DOMAIN_TLD_PATH_n§. " +
+      "Do NOT fabricate tokens. Only use tokens from user messages and tool results.",
+  },
+  minItems: 1,
+  description: "List of URL tokens to fetch content from.",
+};
+
+/**
+ * get_page_content tool configs for every GET_PAGE_CONTENT_MODE other than
+ * PLAIN, whose config is the one already in `toolsConfig`.
+ */
+const GET_PAGE_CONTENT_TOOL_CONFIGS = {
+  [GET_PAGE_CONTENT_MODE.SEARCH]: {
+    type: "function",
+    function: {
+      name: GET_PAGE_CONTENT,
+      description:
+        `${GET_PAGE_CONTENT_BASE_DESCRIPTION} Long pages don't fit: pass a query to get the ` +
+        "parts relevant to it. Write the query in the language of the page, and use a " +
+        "section's heading to get that section.",
+      parameters: {
+        type: "object",
+        properties: {
+          url_list: GET_PAGE_CONTENT_URL_LIST_PROPERTY,
+          query: {
+            type: "string",
+            description:
+              "What you are looking for on the pages, as a short self-contained question or " +
+              "description. Optional; omit it to read from the start of the page.",
+          },
+        },
+        required: ["url_list"],
+      },
+    },
+  },
+  [GET_PAGE_CONTENT_MODE.OVERVIEW]: {
+    type: "function",
+    function: {
+      name: GET_PAGE_CONTENT,
+      description:
+        `${GET_PAGE_CONTENT_BASE_DESCRIPTION} Long pages don't fit: returns the start of the ` +
+        "page and the opening of each section.",
+      parameters: {
+        type: "object",
+        properties: {
+          url_list: GET_PAGE_CONTENT_URL_LIST_PROPERTY,
+        },
+        required: ["url_list"],
+      },
+    },
+  },
+  [GET_PAGE_CONTENT_MODE.SEARCH_AND_OVERVIEW]: {
+    type: "function",
+    function: {
+      name: GET_PAGE_CONTENT,
+      description:
+        `${GET_PAGE_CONTENT_BASE_DESCRIPTION} Long pages don't fit: pass a query to get the ` +
+        "parts relevant to it, or omit the query to get an overview (the start of the page " +
+        "and the opening of each section), e.g. to summarize the page. Write the query in " +
+        "the language of the page, and use a section's heading to get that section.",
+      parameters: {
+        type: "object",
+        properties: {
+          url_list: GET_PAGE_CONTENT_URL_LIST_PROPERTY,
+          query: {
+            type: "string",
+            description:
+              "What you are looking for on the pages, as a short self-contained question or " +
+              "description. Omit it when you need the whole page, e.g. for a summary.",
+          },
+        },
+        required: ["url_list"],
+      },
+    },
+  },
+};
+
+/**
+ * The get_page_content config for the current mode, or null for PLAIN,
+ * whose config is the one already in `toolsConfig`.
+ *
+ * @returns {object|null}
+ */
+export function getPageContentToolConfig() {
+  return GET_PAGE_CONTENT_TOOL_CONFIGS[selectGetPageContentMode()] ?? null;
 }
 
 export const toolsConfig = [
@@ -1166,6 +1309,14 @@ export class GetPageContent {
   static MAX_CHARACTERS = 10000;
 
   /**
+   * How much of a page getText() extracts before search or overview
+   * selection runs, so a long page isn't truncated to MAX_CHARACTERS before
+   * either ever sees the rest of it. Only used in GET_PAGE_CONTENT_MODEs
+   * other than PLAIN.
+   */
+  static MAX_EXTRACTED_CHARACTERS = 300000;
+
+  /**
    * Generous until telemetry shows real transcript lengths. 2^16
    * because `text_length` is rounded down to a power of two, so its 65536
    * bucket counts exactly the truncated transcripts.
@@ -1203,6 +1354,9 @@ export class GetPageContent {
    *
    * @param {object} toolParams
    * @param {string[]} toolParams.url_list
+   * @param {string} [toolParams.query] - What to look for on a page too long
+   *   to fit, used when GET_PAGE_CONTENT_MODE is SEARCH or
+   *   SEARCH_AND_OVERVIEW. Ignored otherwise.
    * @param {AbortSignal} [toolParams.signal] - Cancels in-flight extractions
    *   (and tears down any headless browser) when it aborts.
    * @param {number} [toolParams.settleDelayMs] - Extra wait for headless loads.
@@ -1215,7 +1369,7 @@ export class GetPageContent {
    *   accessDenied?: true, metadata?: StructuredMetadata}>>}
    */
   static async getPageContent(
-    { url_list, signal, settleDelayMs, includeMetadata = false },
+    { url_list, query, signal, settleDelayMs, includeMetadata = false },
     conversation
   ) {
     // Sanitize the inputs from the language model:
@@ -1277,7 +1431,8 @@ export class GetPageContent {
               conversation,
               signal,
               settleDelayMs,
-              includeMetadata
+              includeMetadata,
+              query
             );
           ChromeUtils.addProfilerMarker(
             "SmartWindow",
@@ -1403,6 +1558,7 @@ export class GetPageContent {
    *   headless browser) when it aborts.
    * @param {number} [settleDelayMs] - Extra wait for headless loads.
    * @param {boolean} [includeMetadata]
+   * @param {string} [query] - See getPageContent.
    *
    * @returns {Promise<{ok: boolean, content: string, accessDenied?: true,
    *   metadata?: StructuredMetadata}>}
@@ -1414,7 +1570,8 @@ export class GetPageContent {
     conversation,
     signal,
     settleDelayMs,
-    includeMetadata
+    includeMetadata,
+    query
   ) {
     if (signal?.aborted) {
       throw new DOMException("Aborted", "AbortError");
@@ -1445,7 +1602,8 @@ export class GetPageContent {
         `${sanitizeUntrustedContent(tab.label)} (${url})`,
         url,
         signal,
-        includeMetadata
+        includeMetadata,
+        query
       );
     }
 
@@ -1472,6 +1630,7 @@ export class GetPageContent {
               url,
               signal,
               includeMetadata,
+              query,
               traceId
             ),
           anonymousFetch: true,
@@ -1498,6 +1657,7 @@ export class GetPageContent {
           url,
           signal,
           includeMetadata,
+          query,
           traceId
         ),
       settleDelayMs,
@@ -1516,6 +1676,7 @@ export class GetPageContent {
    * @param {AbortSignal} [signal] - Rejects the extraction early if it aborts,
    *   which lets the headless browser hosting the read be torn down promptly.
    * @param {boolean} [includeMetadata]
+   * @param {string} [query] - See getPageContent.
    * @param {TraceId} [traceId] - Correlates this extraction with the enclosing
    *   headless-extractor profiler marker.
    * @returns {Promise<{ok: boolean, content: string,
@@ -1531,19 +1692,25 @@ export class GetPageContent {
     sourceUrl,
     signal,
     includeMetadata,
+    query,
     traceId
   ) {
     const pendingMetadata = includeMetadata
       ? GetPageContent.#readPageMetadata(pageExtractor, signal, traceId)
       : null;
+    const mode = selectGetPageContentMode();
+    const selects = mode !== GET_PAGE_CONTENT_MODE.PLAIN;
     const extraction = await raceAbort(
       pageExtractor.getText(
         {
-          sufficientLength: GetPageContent.MAX_CHARACTERS,
+          sufficientLength: selects
+            ? GetPageContent.MAX_EXTRACTED_CHARACTERS
+            : GetPageContent.MAX_CHARACTERS,
           sufficientTranscriptLength: GetPageContent.MAX_TRANSCRIPT_CHARACTERS,
           cleanWhitespace: true,
           removeBoilerplate: true,
           sourceUrl,
+          includeBlocks: selects,
         },
         traceId
       ),
@@ -1557,7 +1724,7 @@ export class GetPageContent {
       };
     }
 
-    const { text, links } = extraction;
+    const { text, links, blocks } = extraction;
     conversation.addSeenUrls(links);
 
     // If an extraction succeeds set the security properties.
@@ -1573,13 +1740,94 @@ export class GetPageContent {
       };
     }
 
+    const fitted = selects
+      ? await GetPageContent.#fitPageContent({ text, blocks, query, mode })
+      : text;
+
     const metadata = await pendingMetadata;
     signal?.throwIfAborted();
     return {
       ok: true,
-      content: `Content from ${label}:\n\n${text}`,
+      content: `Content from ${label}:\n\n${fitted}`,
       ...(metadata && { metadata }),
     };
+  }
+
+  /**
+   * Fits extraction text into MAX_CHARACTERS using search or overview
+   * selection, when the mode and query allow it; otherwise falls back to a
+   * plain truncation, the same as a page extracted with PLAIN mode.
+   *
+   * @param {object} options
+   * @param {string} options.text
+   * @param {TextBlock[]} [options.blocks]
+   * @param {string} [options.query]
+   * @param {GET_PAGE_CONTENT_MODE} options.mode
+   * @returns {Promise<string>}
+   */
+  static async #fitPageContent({ text, blocks, query, mode }) {
+    if (text.length <= GetPageContent.MAX_CHARACTERS) {
+      return text;
+    }
+    const trimmedQuery = typeof query == "string" ? query.trim() : "";
+    const canSearch =
+      trimmedQuery &&
+      (mode === GET_PAGE_CONTENT_MODE.SEARCH ||
+        mode === GET_PAGE_CONTENT_MODE.SEARCH_AND_OVERVIEW);
+    const canOverview =
+      !trimmedQuery &&
+      (mode === GET_PAGE_CONTENT_MODE.OVERVIEW ||
+        mode === GET_PAGE_CONTENT_MODE.SEARCH_AND_OVERVIEW);
+
+    if (!blocks?.length || (!canSearch && !canOverview)) {
+      return text.slice(0, GetPageContent.MAX_CHARACTERS);
+    }
+
+    const headed = lazy.withNearestHeading(blocks);
+    let indexes;
+    if (canSearch) {
+      const index = await lazy.PageIndex.create(blocks.map(b => b.text));
+      try {
+        const tokens = await index.correctTypos(lazy.tokenize(trimmedQuery));
+        const scores = await index.scores(tokens);
+        indexes = lazy.selectBlocks(headed, scores, {
+          budget: GetPageContent.MAX_CHARACTERS,
+        });
+      } finally {
+        await index.close();
+      }
+    } else {
+      indexes = lazy.selectOverviewBlocks(headed, {
+        budget: GetPageContent.MAX_CHARACTERS,
+      });
+    }
+
+    return indexes.length
+      ? GetPageContent.#formatBlocks(headed, indexes)
+      : text.slice(0, GetPageContent.MAX_CHARACTERS);
+  }
+
+  /**
+   * Joins selected blocks in document order, labeling a block with its
+   * nearest heading whenever that heading differs from the last one shown
+   * (a heading block's own text already serves as its label).
+   *
+   * @param {Array<TextBlock & {heading: string | null}>} headed
+   * @param {number[]} indexes
+   * @returns {string}
+   */
+  static #formatBlocks(headed, indexes) {
+    const parts = [];
+    let lastHeading = null;
+    for (const i of indexes) {
+      const { text, heading } = headed[i];
+      if (heading && heading !== lastHeading) {
+        parts.push(`## ${heading}`);
+      }
+      lastHeading = heading;
+      parts.push(text);
+    }
+    return parts.join("\n");
   }
 
   /**

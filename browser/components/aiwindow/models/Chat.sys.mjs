@@ -24,6 +24,7 @@ import {
   ADD_MEMORY,
   SEARCH_THE_WEB,
   searchTheWebToolConfig,
+  getPageContentToolConfig,
   GET_SKILL,
 } from "moz-src:///browser/components/aiwindow/models/Tools.sys.mjs";
 import {
@@ -353,6 +354,14 @@ function filterFeatureGatedTools(tools) {
   if (searchTheWebConfig) {
     filtered = filtered.map(t =>
       t.function?.name === SEARCH_THE_WEB ? searchTheWebConfig : t
+    );
+  }
+  // Same idea: get_page_content's query parameter and description only make
+  // sense to offer when search and/or overview mode is enabled.
+  const pageContentConfig = getPageContentToolConfig();
+  if (pageContentConfig) {
+    filtered = filtered.map(t =>
+      t.function?.name === GET_PAGE_CONTENT ? pageContentConfig : t
     );
   }
   if (!lazy.SmartWindowAvailability.isAvailable("aitab")) {
