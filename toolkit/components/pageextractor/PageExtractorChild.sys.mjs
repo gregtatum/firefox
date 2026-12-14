@@ -8,6 +8,7 @@
  * @import { GetTextOptions, CanvasSnapshot, ExtractionResult, PageMetadata, ReaderModeDocument, StructuredMetadata } from './PageExtractor.d.ts'
  * @import { PageExtractorParent } from './PageExtractorParent.sys.mjs'
  * @import { PageExtractorPhase, TraceId } from './PageExtractorEvents.sys.mjs'
+ * @import { SiteExtraction } from './SiteExtractors.sys.mjs'
  */
 
 /**
@@ -32,10 +33,8 @@ const lazy = XPCOMUtils.declareLazy({
     "moz-src:///toolkit/components/pageextractor/DOMExtractor.sys.mjs",
   extractStructuredMetadata:
     "moz-src:///toolkit/components/pageextractor/StructuredMetadata.sys.mjs",
-  shouldExtractYouTube:
-    "moz-src:///toolkit/components/pageextractor/YouTubeExtraction.sys.mjs",
-  getYouTubeContent:
-    "moz-src:///toolkit/components/pageextractor/YouTubeExtraction.sys.mjs",
+  findSiteExtractor:
+    "moz-src:///toolkit/components/pageextractor/SiteExtractors.sys.mjs",
   shouldExtractGoogleDoc:
     "moz-src:///toolkit/components/pageextractor/GoogleDocsExtraction.sys.mjs",
   getGoogleDocContent:
@@ -44,10 +43,6 @@ const lazy = XPCOMUtils.declareLazy({
     "moz-src:///toolkit/components/pageextractor/PageExtractorEvents.sys.mjs",
   Phase: () => lazy.PageExtractorEvent.Phase,
   isProbablyReaderable: "resource://gre/modules/Readerable.sys.mjs",
-  youtubeTimeoutMs: {
-    pref: "browser.pageextractor.youtube.timeoutMs",
-    default: 3000,
-  },
   googleDocsTimeoutMs: {
     pref: "browser.pageextractor.googledocs.timeoutMs",
     default: 5000,
@@ -572,32 +567,22 @@ export class PageExtractorChild extends JSWindowActorChild {
         /** @type {HTMLElement} */
         let rootNode;
 
-        // YouTube extraction is a best-effort enhancement: any failure is
-        // logged and degrades to an empty string so the generic page
-        // extraction is used.
-        let youtubeContentPromise = null;
+        // A site extractor is a best-effort enhancement: a failure is logged
+        // and the generic walk is used.
         const sourceUrl = URL.parse(options.sourceUrl);
-        if (lazy.shouldExtractYouTube(sourceUrl)) {
-          youtubeContentPromise = this.#trace(
-            lazy.Phase.youtubeExtract,
-            { traceId: event.traceId, strategy: "youtube" },
-            async youtubeEvent => {
-              const result = await lazy.getYouTubeContent(document, {
-                timeoutMs: lazy.youtubeTimeoutMs,
-                sufficientLength:
-                  options.sufficientTranscriptLength ??
-                  options.sufficientLength,
-                currentVideoId: sourceUrl.searchParams.get("v"),
-              });
-              youtubeEvent.finish({
-                status: result.text ? "success" : "empty",
-                textLength: result.text.length,
-              });
-              return result;
-            }
+        const site = lazy.findSiteExtractor(sourceUrl);
+        /** @type {Promise<SiteExtraction | null> | null} */
+        let siteExtraction = null;
+        if (site?.extractor) {
+          const { extractor } = site;
+          siteExtraction = this.#trace(
+            extractor.phase,
+            { traceId: event.traceId, strategy: site.name },
+            siteEvent =>
+              extractor.extract(document, sourceUrl, options, siteEvent)
           ).catch(error => {
-            lazy.console.warn("Failed to extract YouTube content", error);
-            return { text: "", replacesContent: false };
+            lazy.console.warn(`Failed to extract ${site.name} content`, error);
+            return null;
           });
         }
 
@@ -756,21 +741,15 @@ export class PageExtractorChild extends JSWindowActorChild {
           );
         }
 
-        // On YouTube a transcript block replaces the generic walk. Without
-        // a transcript the generic walk is kept (so comments and other page content
-        // survive) and the clean metadata block (header fields + description), which
-        // that walk only captures noisily and truncated, is prepended to it.
-        const youtube = youtubeContentPromise
-          ? await youtubeContentPromise
-          : null;
+        // A site's text replaces the walk, like a YouTube transcript, or is
+        // prepended to it so the rest of the page survives.
+        const siteResult = await siteExtraction;
         let finalText = text;
-        if (youtube?.text) {
-          finalText = youtube.replacesContent
-            ? youtube.text
-            : [youtube.text, text].filter(Boolean).join("\n\n");
-          strategy = youtube.replacesContent
-            ? "youtube-transcript"
-            : "youtube-dom";
+        if (siteResult?.text) {
+          finalText = siteResult.replacesContent
+            ? siteResult.text
+            : [siteResult.text, text].filter(Boolean).join("\n\n");
+          strategy = siteResult.strategy;
           event.addData({ strategy });
         }
 

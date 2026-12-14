@@ -5,29 +5,57 @@
 // @ts-check
 
 /**
- * Site-specific handling, looked up from the page URL.
+ * Site-specific handling, looked up from the page URL. A site's DOM strategy
+ * and its extractor share one entry, so the generic walk never filters out
+ * content that the site's extractor was not run to replace.
  */
 
 /**
- * @import { ExtractionStrategy } from './PageExtractor.d.ts'
+ * @import { GetTextOptions, ExtractionStrategy } from './PageExtractor.d.ts'
+ * @import { PageExtractorPhase } from './PageExtractorEvents.sys.mjs'
  */
 
 import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
+import { PageExtractorEvent } from "moz-src:///toolkit/components/pageextractor/PageExtractorEvents.sys.mjs";
 
 const lazy = XPCOMUtils.declareLazy({
   SearchStaticData:
     "moz-src:///toolkit/components/search/SearchStaticData.sys.mjs",
   shouldExtractYouTube:
     "moz-src:///toolkit/components/pageextractor/YouTubeExtraction.sys.mjs",
+  getYouTubeContent:
+    "moz-src:///toolkit/components/pageextractor/YouTubeExtraction.sys.mjs",
+  youtubeTimeoutMs: {
+    pref: "browser.pageextractor.youtube.timeoutMs",
+    default: 3000,
+  },
 });
 
 /**
+ * @typedef {object} SiteExtraction
+ * @property {string} text - The site's text for the read.
+ * @property {boolean} replacesContent - True when `text` replaces the walk,
+ *   false when it is prepended to it.
+ * @property {string} strategy - The strategy recorded for the read.
+ */
+
+/**
  * @typedef {object} SiteExtractor
- * @property {string} name - Identifies the site.
+ * @property {string} name - Recorded as the strategy of the `extractor` trace.
  * @property {(url: URL) => boolean} matches - Whether the entry handles the
  *   page at `url`.
  * @property {ExtractionStrategy} [domStrategy] - How the generic walk treats
  *   the page.
+ * @property {SiteContentExtractor} [extractor] - Reads the site's content
+ *   alongside the walk.
+ */
+
+/**
+ * @typedef {object} SiteContentExtractor
+ * @property {PageExtractorPhase} phase - The phase `extract` is traced as.
+ * @property {(document: Document, url: URL, options: GetTextOptions, event: PageExtractorEvent) => Promise<SiteExtraction>} extract
+ *   Finishes `event` with its status. Resolves with empty text when there is
+ *   nothing, so only the walk is used.
  */
 
 /** @type {SiteExtractor[]} */
@@ -66,6 +94,28 @@ const SITE_EXTRACTORS = [
       ].join(", "),
       formatBlockAnchorsAsMarkdown: false,
       formatBlockAnchorSelector: null,
+    },
+    extractor: {
+      phase: PageExtractorEvent.Phase.youtubeExtract,
+      async extract(document, url, options, event) {
+        const result = await lazy.getYouTubeContent(document, {
+          timeoutMs: lazy.youtubeTimeoutMs,
+          sufficientLength:
+            options.sufficientTranscriptLength ?? options.sufficientLength,
+          currentVideoId: url.searchParams.get("v"),
+        });
+        event.finish({
+          status: result.text ? "success" : "empty",
+          textLength: result.text.length,
+        });
+        return {
+          text: result.text,
+          replacesContent: result.replacesContent,
+          strategy: result.replacesContent
+            ? "youtube-transcript"
+            : "youtube-dom",
+        };
+      },
     },
   },
 ];
