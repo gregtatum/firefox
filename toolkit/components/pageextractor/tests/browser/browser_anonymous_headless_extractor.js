@@ -10,14 +10,6 @@ const { HttpServer } = ChromeUtils.importESModule(
   "resource://testing-common/httpd.sys.mjs"
 );
 
-// The test directory as a path, e.g. "/browser/toolkit/.../tests/browser/", so
-// the support files can be requested from any of the mochitest server's hosts
-// by prepending an origin such as https://example.com.
-const TEST_DIR = getRootDirectory(gTestPath).replace(
-  "chrome://mochitests/content",
-  ""
-);
-
 const SIMPLE_PAGE = `
   <!DOCTYPE html>
   <html><head><meta charset="utf-8"><title>t</title></head>
@@ -375,4 +367,44 @@ add_task(async function test_anonymous_fetch_no_persisted_side_effects() {
   } finally {
     await cleanup();
   }
+});
+
+/**
+ * Downloads are sandboxed in an anonymous read, so a download the page starts
+ * is blocked, and the page is read once it is.
+ */
+add_task(async function test_anonymous_fetch_page_started_download() {
+  const { Downloads } = ChromeUtils.importESModule(
+    "resource://gre/modules/Downloads.sys.mjs"
+  );
+  const downloads = await Downloads.getList(Downloads.ALL);
+  const downloadCount = (await downloads.getAll()).length;
+  const held = serveHeldLoad("download");
+
+  const read = PageExtractorParent.getHeadlessExtractor({
+    urlString: held.url,
+    anonymousFetch: true,
+    callback: async pageExtractor => ({
+      text: (await pageExtractor.getText())?.text,
+      loading: await isLoading(pageExtractor.browsingContext),
+    }),
+  });
+  ok(
+    await held.pageReadyDuringLoad(),
+    "The page got ready while its download was held."
+  );
+  await held.release();
+
+  const { text, loading } = await read;
+  ok(!loading, "The page is read only once its download has ended.");
+  is(
+    text,
+    "This page redirects itself.",
+    "The page that started the download is read."
+  );
+  is(
+    (await downloads.getAll()).length,
+    downloadCount,
+    "The download the page started was not saved."
+  );
 });

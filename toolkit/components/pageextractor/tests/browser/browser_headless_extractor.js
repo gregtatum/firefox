@@ -3,14 +3,6 @@
 
 "use strict";
 
-// The test directory as a path, e.g. "/browser/toolkit/.../tests/browser/", so
-// the support files can be requested from any of the mochitest server's hosts
-// by prepending an origin such as https://example.com.
-const TEST_DIR = getRootDirectory(gTestPath).replace(
-  "chrome://mochitests/content",
-  ""
-);
-
 /**
  * Tests basic headless content extraction. The page is loaded in the background and
  * the content is extracted.
@@ -327,6 +319,135 @@ add_task(async function test_headless_extraction_abandoned_offsite_error() {
   } finally {
     await cleanup();
   }
+});
+
+/**
+ * A navigation off the site that never commits leaves nothing to blame once it
+ * has ended, even while the page is loading another page on the site.
+ */
+add_task(
+  async function test_headless_extraction_abandoned_offsite_then_same_site_load() {
+    const { PageExtractorParent } = ChromeUtils.importESModule(
+      "resource://gre/actors/PageExtractorParent.sys.mjs"
+    );
+    const offSite = `https://w3c-test.org${TEST_DIR}no_content.sjs`;
+    const offSiteLoadEnded = observeOffSiteLoadEnded(offSite);
+    const heldUrl = `https://example.com${TEST_DIR}held_load.sjs?page`;
+    const sameSiteLoadHeld = TestUtils.topicObserved(
+      "http-on-modify-request",
+      subject => subject.QueryInterface(Ci.nsIChannel).URI.spec === heldUrl
+    );
+
+    try {
+      await Assert.rejects(
+        PageExtractorParent.getHeadlessExtractor({
+          urlString:
+            `https://example.com${TEST_DIR}client_redirect.sjs?` +
+            `domcontentloaded|${encodeURIComponent(offSite)}`,
+          callback: async pageExtractor => {
+            const browsingContext = await offSiteLoadEnded;
+            await SpecialPowers.spawn(browsingContext, [heldUrl], href => {
+              content.location.href = href;
+            });
+            await sameSiteLoadHeld;
+            const { text } = await pageExtractor.getText();
+            is(
+              text,
+              "This page redirects itself.",
+              "The page is read while it loads another page on the site."
+            );
+            throw new Error("The caller could not use the page.");
+          },
+        }),
+        error =>
+          error.name === "Error" &&
+          error.message === "The caller could not use the page.",
+        "The caller's own error reaches it unchanged."
+      );
+    } finally {
+      await fetch(`https://example.com${TEST_DIR}held_load.sjs?release`);
+    }
+  }
+);
+
+/**
+ * A page can start a load that never replaces it, the way a download page
+ * starts its download. The page is read once that load ends, even when it got
+ * ready while the load was still going.
+ */
+add_task(async function test_headless_extraction_abandoned_same_site_load() {
+  const { PageExtractorParent } = ChromeUtils.importESModule(
+    "resource://gre/actors/PageExtractorParent.sys.mjs"
+  );
+  const held = serveHeldLoad("no-content");
+
+  const read = PageExtractorParent.getHeadlessExtractor({
+    urlString: held.url,
+    callback: async pageExtractor => ({
+      text: (await pageExtractor.getText())?.text,
+      loading: await isLoading(pageExtractor.browsingContext),
+    }),
+  });
+  ok(
+    await held.pageReadyDuringLoad(),
+    "The page got ready while its load was held."
+  );
+  await held.release();
+
+  const { text, loading } = await read;
+  ok(!loading, "The page is read only once its load has ended.");
+  is(
+    text,
+    "This page redirects itself.",
+    "The page is read after the load it started ends without replacing it."
+  );
+});
+
+/**
+ * A load the page started that commits replaces the page being waited on, so
+ * the page it loads is read instead.
+ */
+add_task(async function test_headless_extraction_held_replacement_load() {
+  const { PageExtractorParent } = ChromeUtils.importESModule(
+    "resource://gre/actors/PageExtractorParent.sys.mjs"
+  );
+  const held = serveHeldLoad("page");
+
+  const read = PageExtractorParent.getHeadlessExtractor({
+    urlString: held.url,
+    callback: async (pageExtractor, traceId) => ({
+      text: (await pageExtractor.getText())?.text,
+      flowId: traceId.flowId,
+    }),
+  });
+  ok(
+    await held.pageReadyDuringLoad(),
+    "The page got ready while its load was held."
+  );
+  await held.release();
+
+  const { text, flowId } = await read;
+  is(
+    text,
+    "The held page replaced the one that started it.",
+    "The page that replaced the one being waited on is read."
+  );
+
+  await Services.fog.testFlushAllChildren();
+  const waits = Glean.pageExtractor.phase
+    .testGetValue("page-extractor")
+    .filter(
+      e =>
+        e.extra.phase === "wait-for-ready" &&
+        e.extra.process === "content" &&
+        e.extra.flow_id === flowId
+    )
+    .map(e => e.extra.status);
+  Assert.deepEqual(
+    waits.sort(),
+    ["document-unloaded", "success"],
+    "The replaced page's wait is recorded as unloaded, and its replacement's as a success."
+  );
 });
 
 /**

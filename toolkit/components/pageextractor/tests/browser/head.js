@@ -4,6 +4,14 @@
 const BLANK_PAGE =
   "data:text/html;charset=utf-8,<!DOCTYPE html><title>Blank</title>Blank page";
 
+// The test directory as a path, e.g. "/browser/toolkit/.../tests/browser/", so
+// the support files can be requested from any of the mochitest server's hosts
+// by prepending an origin such as https://example.com.
+const TEST_DIR = getRootDirectory(gTestPath).replace(
+  "chrome://mochitests/content",
+  ""
+);
+
 /** @type {import("../../../ml/tests/MLTestUtils.sys.mjs")} */
 const { MLTestUtils } = ChromeUtils.importESModule(
   "resource://testing-common/MLTestUtils.sys.mjs"
@@ -94,6 +102,58 @@ async function openSupportFile(file) {
       );
     },
   };
+}
+
+/**
+ * Serves a page that starts a load on DOMContentLoaded, which the server holds
+ * until `release()` and then answers as `answer`.
+ *
+ * @param {"no-content" | "page" | "download"} answer
+ */
+function serveHeldLoad(answer) {
+  const dir = `https://example.com${TEST_DIR}`;
+  const heldUrl = `${dir}held_load.sjs?${answer}`;
+  const requested = TestUtils.topicObserved(
+    "http-on-modify-request",
+    subject => subject.QueryInterface(Ci.nsIChannel).URI.spec === heldUrl
+  ).then(([channel]) => channel.loadInfo.targetBrowsingContext);
+  return {
+    url: `${dir}client_redirect.sjs?domcontentloaded|${encodeURIComponent(heldUrl)}`,
+    /**
+     * Queued behind a read's own idle callback and frames, so it resolves to
+     * whether the load is still held once the page is ready. False too when a
+     * read that did not wait already closed the page.
+     */
+    async pageReadyDuringLoad() {
+      return SpecialPowers.spawn(await requested, [], async () => {
+        await new Promise(resolve => content.requestIdleCallback(resolve));
+        await new Promise(resolve =>
+          content.requestAnimationFrame(() =>
+            content.requestAnimationFrame(resolve)
+          )
+        );
+        return docShell.QueryInterface(Ci.nsIWebProgress).isLoadingDocument;
+      }).catch(error => {
+        if (error.name !== "AbortError") {
+          throw error;
+        }
+        return false;
+      });
+    },
+    release: () => fetch(`${dir}held_load.sjs?release`),
+  };
+}
+
+/**
+ * @param {BrowsingContext} browsingContext
+ * @returns {Promise<boolean>} Whether a load is still going in the page.
+ */
+function isLoading(browsingContext) {
+  return SpecialPowers.spawn(
+    browsingContext,
+    [],
+    () => docShell.QueryInterface(Ci.nsIWebProgress).isLoadingDocument
+  );
 }
 
 /**

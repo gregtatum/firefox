@@ -120,15 +120,23 @@ export class PageExtractorParent extends JSWindowActorParent {
    * @param {number} [refreshWithinMs] - A refresh only counts as a pending
    *   navigation when it fires within this many milliseconds.
    * @param {number} [settleDelayMs] - Extra wait after the page is ready.
+   * @param {boolean} [waitForStartedLoad] - Also wait for a load the page
+   *   started to end, or to replace the page.
    * @returns {Promise<{hasPendingNavigation: boolean}>}
    */
-  async waitForPageReady(traceId, refreshWithinMs, settleDelayMs) {
+  async waitForPageReady(
+    traceId,
+    refreshWithinMs,
+    settleDelayMs,
+    waitForStartedLoad
+  ) {
     return this.#trace(lazy.Phase.waitForReady, { traceId }, async event => {
       try {
         return await this.sendQuery("PageExtractorParent:WaitForPageReady", {
           traceId: event.traceId,
           refreshWithinMs,
           settleDelayMs,
+          waitForStartedLoad,
         });
       } catch (error) {
         // The document was replaced or its browser torn down before it was
@@ -512,7 +520,8 @@ export class PageExtractorParent extends JSWindowActorParent {
                 .waitForPageReady(
                   traceId,
                   deadline - ChromeUtils.now(),
-                  settleDelayMs
+                  settleDelayMs,
+                  true
                 )
                 .then(
                   ({ hasPendingNavigation }) => {
