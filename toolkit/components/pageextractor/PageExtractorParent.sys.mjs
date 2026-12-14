@@ -373,11 +373,11 @@ export class PageExtractorParent extends JSWindowActorParent {
       event => {
         const { traceId } = event;
 
-        // Covers navigating the hidden browser up to onLocationChange,
-        // before the page-ready wait starts. Whichever of three outcomes
-        // (navigation commits, the actor lookup throws, or the load times
-        // out) happens first finishes it; finish()'s idempotency handles
-        // the rest.
+        // Covers navigating the hidden browser up to the creation of its new
+        // document, before the page-ready wait starts. Whichever of three
+        // outcomes (a document on the site, an error page, or the load timing
+        // out) happens first finishes it; finish()'s idempotency handles the
+        // rest.
         const navigateEvent = new lazy.PageExtractorEvent(
           lazy.Phase.headlessNavigate,
           { process: "parent", traceId }
@@ -428,6 +428,7 @@ export class PageExtractorParent extends JSWindowActorParent {
             const deadline = ChromeUtils.now() + timeoutMs;
             // Recorded so a failed read can report a block instead of a stall.
             let offSiteLocation = null;
+            let loadedOnSite = false;
             /** @type {PromiseWithResolvers<PageExtractorParent>} */
             let actorResolver = Promise.withResolvers();
 
@@ -439,132 +440,95 @@ export class PageExtractorParent extends JSWindowActorParent {
               return isAllowedScheme && isSameSite(url.URI, location);
             };
 
-            const progressFlags =
-              Ci.nsIWebProgress.NOTIFY_LOCATION |
-              Ci.nsIWebProgress.NOTIFY_STATE_DOCUMENT;
-            const progressListener = {
-              QueryInterface: ChromeUtils.generateQI([
-                "nsIWebProgressListener",
-                "nsISupportsWeakReference",
-              ]),
-              /**
-               * Watched when the load starts, not when it commits: by commit the
-               * document is gone and its actor has already rejected the read.
-               *
-               * @param {nsIWebProgress} webProgress
-               * @param {nsIRequest} request
-               * @param {number} stateFlags
-               * @param {nsresult} _status
-               */
-              onStateChange(webProgress, request, stateFlags, _status) {
-                const { STATE_START, STATE_IS_DOCUMENT } =
-                  Ci.nsIWebProgressListener;
+            /**
+             * Starts the page-ready wait on each new document on the requested
+             * site. Changing the address within a page, or a load that ends
+             * without replacing it, makes no new document.
+             *
+             * @param {WindowGlobalParent} windowGlobal
+             */
+            const onWindowGlobalCreated = windowGlobal => {
+              const { browsingContext } = windowGlobal;
+              if (
+                browsingContext.parent ||
+                browsingContext.embedderElement !== browser ||
+                windowGlobal.isInitialDocument
+              ) {
+                return;
+              }
+              const location = windowGlobal.documentURI;
+              if (!isRequestedSite(location)) {
+                // about:blank is the only about: page a site can navigate to,
+                // so any other stands in for a load that failed.
                 if (
-                  !webProgress.isTopLevel ||
-                  !(stateFlags & STATE_START) ||
-                  !(stateFlags & STATE_IS_DOCUMENT) ||
-                  !(request instanceof Ci.nsIChannel)
+                  location.schemeIs("about") &&
+                  location.filePath !== "blank"
                 ) {
-                  return;
-                }
-                if (!isRequestedSite(request.URI)) {
-                  lazy.console.log(
-                    "A load started that wasn't the same site.",
-                    request.URI.spec,
-                    url.href
+                  // TODO (Bug 2001385) - It would be nice to tell an
+                  // `about:neterror` page or other similar errors apart.
+                  const error = new DOMException(
+                    "PageExtractor could not run on that page or the page could not be found.",
+                    "NotSupportedError"
                   );
-                  offSiteLocation = request.URI.spec;
-                  notifyHeadlessLocation(offSiteLocation);
-                }
-              },
-              /**
-               * @param {nsIWebProgress} webProgress
-               * @param {nsIRequest} _request
-               * @param {nsIURI} location
-               * @param {number} _flags
-               */
-              onLocationChange(webProgress, _request, location, _flags) {
-                if (!webProgress.isTopLevel) {
-                  lazy.console.log(
-                    "Headless browser had a non-top level location change."
-                  );
-                  return;
-                }
-                if (!isRequestedSite(location)) {
-                  lazy.console.log(
-                    "A location change happened that wasn't the same site.",
-                    location.spec,
-                    url.href
-                  );
-                  offSiteLocation = location.spec;
-                  notifyHeadlessLocation(offSiteLocation);
-                  // A chain may bounce through another site, the way a consent or
-                  // single sign-on host hands the request back, so wait for the
-                  // read to fail or time out rather than giving up here.
-                  return;
-                }
-                offSiteLocation = null;
-
-                /** @type {any} - This is reported as an `Element`, but it's a <browser> */
-                const topBrowser = webProgress.browsingContext.topFrameElement;
-
-                let actor;
-                try {
-                  actor =
-                    topBrowser.browsingContext.currentWindowGlobal.getActor(
-                      "PageExtractor"
-                    );
-                } catch (error) {
-                  // TODO (Bug 2001385) - It would be nice to catch if this is the
-                  // `about:neterror` page or other similar errors. This will also fail if you
-                  // try to access something like `about:reader` with the same error.
                   navigateEvent.finish({
                     status: "error",
                     errorName: error.name,
                   });
-                  actorResolver.reject(
-                    new DOMException(
-                      "PageExtractor could not run on that page or the page could not be found.",
-                      error.name
-                    )
-                  );
+                  actorResolver.reject(error);
                   return;
                 }
-
-                navigateEvent.finish({ status: "success" });
-                // If the document is about to be replaced, the read of its
-                // replacement takes over. Off-site nothing replaces it, so the
-                // read fails.
-                const superseded = hasPendingNavigation =>
-                  !offSiteLocation &&
-                  (hasPendingNavigation || wasReplaced(actor));
-                actor
-                  .waitForPageReady(
-                    traceId,
-                    deadline - ChromeUtils.now(),
-                    settleDelayMs
-                  )
-                  .then(
-                    ({ hasPendingNavigation }) => {
-                      if (!superseded(hasPendingNavigation)) {
-                        lazy.console.log(
-                          "Headless PageExtractor is ready",
-                          url
-                        );
-                        actorResolver.resolve(actor);
-                      }
-                    },
-                    error => {
-                      if (!superseded(false)) {
-                        actorResolver.reject(error);
-                      }
-                    }
-                  );
+                lazy.console.log(
+                  "A document loaded that wasn't the same site.",
+                  location.spec,
+                  url.href
+                );
+                offSiteLocation = location.spec;
                 notifyHeadlessLocation(location.spec);
-              },
-            };
+                if (loadedOnSite) {
+                  actorResolver.reject(
+                    new DOMException(
+                      `The page navigated to ${offSiteLocation} instead of ${url.href} before its content could be read.`,
+                      "BlockedError"
+                    )
+                  );
+                }
+                // Before the site's first page, a chain may bounce through
+                // another site, the way a consent or single sign-on host hands
+                // the request back, so wait for the read to fail or time out.
+                return;
+              }
+              offSiteLocation = null;
+              loadedOnSite = true;
 
-            browser.addProgressListener(progressListener, progressFlags);
+              const actor = windowGlobal.getActor("PageExtractor");
+              navigateEvent.finish({ status: "success" });
+              // If the document is about to be replaced, the read of its
+              // replacement takes over. Off-site nothing replaces it, so the
+              // read fails.
+              const superseded = hasPendingNavigation =>
+                !offSiteLocation &&
+                (hasPendingNavigation || wasReplaced(actor));
+              actor
+                .waitForPageReady(
+                  traceId,
+                  deadline - ChromeUtils.now(),
+                  settleDelayMs
+                )
+                .then(
+                  ({ hasPendingNavigation }) => {
+                    if (!superseded(hasPendingNavigation)) {
+                      lazy.console.log("Headless PageExtractor is ready", url);
+                      actorResolver.resolve(actor);
+                    }
+                  },
+                  error => {
+                    if (!superseded(false)) {
+                      actorResolver.reject(error);
+                    }
+                  }
+                );
+              notifyHeadlessLocation(location.spec);
+            };
 
             lazy.console.log("Loading a headless PageExtractor", url);
 
@@ -585,8 +549,6 @@ export class PageExtractorParent extends JSWindowActorParent {
               loadURIOptions.loadFlags =
                 Ci.nsIWebNavigation.LOAD_FLAGS_BYPASS_HISTORY;
             }
-
-            browser.loadURI(url.URI, loadURIOptions);
 
             // The load may never commit on the requested host: the network can
             // stall, or bot detection can redirect to a challenge page elsewhere.
@@ -633,7 +595,12 @@ export class PageExtractorParent extends JSWindowActorParent {
               signal?.removeEventListener("abort", onAbort)
             );
 
+            Services.obs.addObserver(
+              onWindowGlobalCreated,
+              "window-global-created"
+            );
             try {
+              browser.loadURI(url.URI, loadURIOptions);
               return await callback(await ready, traceId);
             } catch (error) {
               if (offSiteLocation && error?.name !== "BlockedError") {
@@ -646,7 +613,10 @@ export class PageExtractorParent extends JSWindowActorParent {
             } finally {
               lazy.clearTimeout(timeoutId);
               headlessDeadlines.delete(onDeadline);
-              browser.removeProgressListener(progressListener, progressFlags);
+              Services.obs.removeObserver(
+                onWindowGlobalCreated,
+                "window-global-created"
+              );
             }
           },
           {
