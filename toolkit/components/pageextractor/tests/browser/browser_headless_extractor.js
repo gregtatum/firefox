@@ -102,259 +102,241 @@ add_task(async function test_headless_extraction_never_loads() {
 });
 
 /**
- * A redirect to another site, the way bot detection sends a request off to a
- * challenge page, is reported as a block rather than a timeout.
+ * Bot detection answers the request with a redirect to a challenge page on its
+ * own host, the way "checking your browser" interstitials do. The site's
+ * content never arrives.
+ *
+ *   example.com/article ──302──▶ challenge host: "Verify you are human"
+ *                                (the article is never served)
+ *
+ * The caller has to be told the page was blocked. Stalling until the deadline
+ * and reporting a timeout would read as the site being slow, and a caller
+ * would retry something that will never work.
  */
 add_task(async function test_headless_extraction_cross_site_redirect() {
+  const challenge = servePage(Site.offSite).html`<p>Verify you are human.</p>`;
+
   await Assert.rejects(
-    readAtDeadline("https://w3c-test.org/", {
-      urlString: `https://example.com${TEST_DIR}redirect_to.sjs?https://w3c-test.org/`,
+    readPage(servePage().redirectsTo(challenge), {
+      untilReaching: challenge,
       callback: () =>
         ok(false, "The callback must not run for a page redirected off-site."),
     }),
     error =>
-      error.name === "BlockedError" &&
-      /ended up at https:\/\/w3c-test\.org\//.test(error.message),
+      error.name === "BlockedError" && error.message.includes(challenge.url),
     "The cross-site redirect is reported as a block, not a timeout."
   );
 });
 
 /**
- * A page can redirect itself instead of the server doing it, with a meta
- * refresh or by setting location. When it lands on the requested site, the
- * page it lands on is the one read.
+ * A site can send the browser on from the page rather than from the server: a
+ * shortened link's landing page, or a "click here if you are not redirected
+ * automatically" interstitial. When it lands back on the requested site, the
+ * page it lands on is the one worth reading.
+ *
+ *   example.com/landing ──meta refresh / location.*──▶ example.com/article
+ *                                                      (read this one)
  */
 add_task(async function test_headless_extraction_same_site_self_redirect() {
-  const { PageExtractorParent } = ChromeUtils.importESModule(
-    "resource://gre/actors/PageExtractorParent.sys.mjs"
-  );
+  const article = servePage().html`<p>The article.</p>`;
 
-  const onSite = `https://example.com${TEST_DIR}redirect_target.html`;
-
-  for (const [mode, mechanism] of [
-    ["meta", '<meta http-equiv="refresh">'],
-    ["replace", "location.replace()"],
-    ["assign", "location.assign()"],
-    ["href", "location.href ="],
+  for (const via of [
+    "meta refresh",
+    "location.replace",
+    "location.assign",
+    "location.href",
   ]) {
-    const result = await PageExtractorParent.getHeadlessExtractor({
-      urlString:
-        `https://example.com${TEST_DIR}client_redirect.sjs?` +
-        `${mode}|${encodeURIComponent(onSite)}`,
-      callback: pageExtractor => pageExtractor.getText(),
-    });
+    const result = await readPage(
+      servePage().navigatesTo(article, { via })
+        .html`<p>Taking you to the article…</p>`,
+      { callback: pageExtractor => pageExtractor.getText() }
+    );
     // The two pages carry different text, so this also rules out the read
-    // having come from the page that issued the redirect.
+    // having come from the page that sent the browser on.
     is(
       result.text,
-      "This page was reached through a redirect.",
-      `${mechanism}: the page the redirect lands on is the one read.`
+      "The article.",
+      `${via}: the page the redirect lands on is the one read.`
     );
   }
 });
 
 /**
- * A challenge page is as often reached without a server redirect: a meta
- * refresh, or a script setting location. Whether the navigation beats the read
- * or the read beats it, the caller is told the page was blocked.
+ * Bot detection reaches its challenge page as often from the page as from the
+ * server: the site serves something, then a meta refresh or a script sends the
+ * browser away. The read may already be underway when that happens.
+ *
+ *   example.com/article ──meta refresh / location.*──▶ challenge host
+ *                                                      (the document being
+ *                                                       read is replaced)
+ *
+ * Whether the navigation beats the read or the read beats it, the caller is
+ * told the page was blocked rather than handed whatever was salvaged.
  */
 add_task(async function test_headless_extraction_client_side_redirect() {
-  const { PageExtractorParent } = ChromeUtils.importESModule(
-    "resource://gre/actors/PageExtractorParent.sys.mjs"
-  );
+  const challenge = servePage(Site.offSite).html`<p>Verify you are human.</p>`;
 
-  const offSite = `https://w3c-test.org${TEST_DIR}redirect_target.html`;
-
-  for (const [mode, mechanism] of [
-    ["meta", '<meta http-equiv="refresh">'],
-    ["replace", "location.replace()"],
-    ["assign", "location.assign()"],
-    ["href", "location.href ="],
+  for (const via of [
+    "meta refresh",
+    "location.replace",
+    "location.assign",
+    "location.href",
   ]) {
     let readBegan = false;
     let documentReplaced = false;
     await Assert.rejects(
-      PageExtractorParent.getHeadlessExtractor({
-        urlString:
-          `https://example.com${TEST_DIR}client_redirect.sjs?` +
-          `${mode}|${encodeURIComponent(offSite)}`,
-        callback: async pageExtractor => {
-          readBegan = true;
-          // A meta refresh only runs once the page has loaded, so the read
-          // can be handed a live actor.
-          await TestUtils.waitForCondition(() => {
-            try {
-              return !pageExtractor.browsingContext;
-            } catch {
-              // The actor went with the document it was bound to.
-              return true;
-            }
-          }, `The ${mode} redirect should replace the document being read.`);
-          documentReplaced = true;
-          return pageExtractor.getText();
-        },
-      }),
+      readPage(
+        servePage().navigatesTo(challenge, { via }).html`<p>The article.</p>`,
+        {
+          callback: async pageExtractor => {
+            readBegan = true;
+            // A meta refresh only runs once the page has loaded, so the read
+            // can be handed a live actor.
+            await TestUtils.waitForCondition(() => {
+              try {
+                return !pageExtractor.browsingContext;
+              } catch {
+                // The actor went with the document it was bound to.
+                return true;
+              }
+            }, `The ${via} redirect should replace the document being read.`);
+            documentReplaced = true;
+            return pageExtractor.getText();
+          },
+        }
+      ),
       error =>
-        error.name === "BlockedError" &&
-        error.message.includes("navigated to https://w3c-test.org/"),
-      `${mechanism} off-site is reported as a block without waiting out the deadline.`
+        error.name === "BlockedError" && error.message.includes(challenge.url),
+      `${via} off-site is reported as a block without waiting out the deadline.`
     );
     // Either ordering is fine, but a read that began must have lost its
     // document.
     ok(
       !readBegan || documentReplaced,
-      `${mechanism}: any read that began lost its document to the redirect.`
+      `${via}: any read that began lost its document to the redirect.`
     );
   }
 });
 
 /**
- * @param {string} offSite - Answered with 204 No Content.
- * @returns {Promise<BrowsingContext>} Resolves with the browsing context that
- *   navigated to `offSite` once that navigation has ended.
- */
-function observeOffSiteLoadEnded(offSite) {
-  return TestUtils.topicObserved(
-    "http-on-examine-response",
-    subject => subject.QueryInterface(Ci.nsIChannel).URI.spec === offSite
-  ).then(async ([channel]) => {
-    const { targetBrowsingContext } = channel.loadInfo;
-    await TestUtils.waitForCondition(
-      () => !targetBrowsingContext.webProgress.isLoadingDocument,
-      "The abandoned navigation should finish loading."
-    );
-    return targetBrowsingContext;
-  });
-}
-
-/**
- * Serves a page that, once loaded, navigates to another site that answers 204
- * No Content, so the navigation starts but the page stays where it is.
+ * "Your download will start shortly" pages — SourceForge, a vendor's installer
+ * page — send the browser at the file itself, usually on a mirror or CDN that
+ * is not the site's own host. The browser saves the file instead of showing
+ * it, so the navigation ends without ever producing a document, and the page
+ * that started it stays exactly where it was.
  *
- * @returns {{ url: string, offSiteLoadEnded: Promise<BrowsingContext>, cleanup: () => Promise<void> }}
+ *   example.com/download ──location.href──▶ mirror/installer.bin
+ *   │                                       no document comes back
+ *   └── still the page on screen, and still the page worth reading ──┘
+ *
+ * The site did not send the read away, so none of this is a block. The mirror
+ * answers 204 rather than serving the file, because a real download writes to
+ * the profile; a read that is allowed to save files covers the attachment
+ * itself in browser_anonymous_headless_extractor.js.
+ *
+ * @param {object} [options]
+ * @param {string} [options.fileSite] - Where the file is served from.
+ * @returns {{ page: TestPage, file: TestPage }}
  */
-function serveAbandonedOffSiteNavigation() {
-  const offSite = `https://w3c-test.org${TEST_DIR}no_content.sjs`;
-  const offSiteLoadEnded = observeOffSiteLoadEnded(offSite);
-  const { html } = MLTestUtils.serveHTML();
-  const { url, cleanup } = html`
-    <p>The page stays where it is.</p>
-    <script>
-      addEventListener("load", () =>
-        setTimeout(() => {
-          location.href = "${offSite}";
-        })
-      );
-    </script>
-  `;
-  return { url, offSiteLoadEnded, cleanup };
+function serveDownloadPage({ fileSite = Site.offSite } = {}) {
+  const file = servePage(fileSite).answersNoContent();
+  const page = servePage().navigatesTo(file, { when: "load" })
+    .html`<p>Your download will start shortly.</p>`;
+  return { page, file };
 }
 
 /**
- * A navigation off the site that never commits leaves the page on the site, so
- * a page that then fails to become ready is a timeout, not a block.
+ * The download leaves the page on the requested site, so a page that then
+ * never gets ready has run out of time. Blaming the mirror would tell the
+ * caller the site blocked a read that the site never interfered with.
  */
 add_task(async function test_headless_extraction_abandoned_offsite_timeout() {
   const { PageExtractorParent } = ChromeUtils.importESModule(
     "resource://gre/actors/PageExtractorParent.sys.mjs"
   );
-  const { url, offSiteLoadEnded, cleanup } = serveAbandonedOffSiteNavigation();
+  const { page, file } = serveDownloadPage();
 
-  try {
-    const read = PageExtractorParent.getHeadlessExtractor({
-      urlString: url,
-      // Keeps the page from becoming ready before the deadline is expired.
-      settleDelayMs: 60 * 60 * 1000,
-      callback: () =>
-        ok(false, "The callback must not run for a page that never got ready."),
-    });
-    const browsingContext = await offSiteLoadEnded;
-    is(
-      browsingContext.currentURI.spec,
-      url,
-      "The navigation off the site was abandoned and the page stayed put."
-    );
-    PageExtractorParent.expireHeadlessLoadsForTesting();
+  const read = readPage(page, {
+    // Keeps the page from becoming ready before the deadline is expired.
+    settleDelayMs: 60 * 60 * 1000,
+    callback: () =>
+      ok(false, "The callback must not run for a page that never got ready."),
+  });
+  const browsingContext = await file.loadEnded;
+  is(
+    browsingContext.currentURI.spec,
+    page.url,
+    "The download never replaced the page, which stayed put."
+  );
+  PageExtractorParent.expireHeadlessLoadsForTesting();
 
-    await Assert.rejects(
-      read,
-      error => error.name === "TimeoutError",
-      "A page that stayed on the site and never got ready is a timeout."
-    );
-  } finally {
-    await cleanup();
-  }
+  await Assert.rejects(
+    read,
+    error => error.name === "TimeoutError",
+    "A page that stayed on the site and never got ready is a timeout."
+  );
 });
 
 /**
- * A navigation off the site that never commits does not turn the caller's own
- * failure into a block.
+ * The same page, read far enough that the caller gets to use it. The download
+ * left nothing to blame, so the caller's own failure reaches it as it is: a
+ * caller told the site blocked the read would give up on a site that works.
  */
 add_task(async function test_headless_extraction_abandoned_offsite_error() {
-  const { PageExtractorParent } = ChromeUtils.importESModule(
-    "resource://gre/actors/PageExtractorParent.sys.mjs"
-  );
-  const { url, offSiteLoadEnded, cleanup } = serveAbandonedOffSiteNavigation();
+  const { page, file } = serveDownloadPage();
 
-  try {
-    await Assert.rejects(
-      PageExtractorParent.getHeadlessExtractor({
-        urlString: url,
-        callback: async pageExtractor => {
-          await offSiteLoadEnded;
-          const { text } = await pageExtractor.getText();
-          is(
-            text,
-            "The page stays where it is.",
-            "The page is still readable after the abandoned navigation."
-          );
-          throw new Error("The caller could not use the page.");
-        },
-      }),
-      error =>
-        error.name === "Error" &&
-        error.message === "The caller could not use the page.",
-      "The caller's own error reaches it unchanged."
-    );
-  } finally {
-    await cleanup();
-  }
+  await Assert.rejects(
+    readPage(page, {
+      callback: async pageExtractor => {
+        await file.loadEnded;
+        const { text } = await pageExtractor.getText();
+        is(
+          text,
+          "Your download will start shortly.",
+          "The page is still readable after the download it started."
+        );
+        throw new Error("The caller could not use the page.");
+      },
+    }),
+    error =>
+      error.name === "Error" &&
+      error.message === "The caller could not use the page.",
+    "The caller's own error reaches it unchanged."
+  );
 });
 
 /**
- * A navigation off the site that never commits leaves nothing to blame once it
- * has ended, even while the page is loading another page on the site.
+ * Download pages move on once the file is away, to a "thanks for downloading"
+ * page on the site. That load is in flight while the read is still going.
+ *
+ *   example.com/download ──▶ mirror/installer.bin   no document, page stays
+ *                        └─▶ example.com/thanks     still loading
+ *
+ * The mirror is long done and has nothing to do with where the page is headed
+ * now, so the read in flight is not reported as having been blocked by it.
  */
 add_task(
   async function test_headless_extraction_abandoned_offsite_then_same_site_load() {
-    const { PageExtractorParent } = ChromeUtils.importESModule(
-      "resource://gre/actors/PageExtractorParent.sys.mjs"
-    );
-    const offSite = `https://w3c-test.org${TEST_DIR}no_content.sjs`;
-    const offSiteLoadEnded = observeOffSiteLoadEnded(offSite);
-    const heldUrl = `https://example.com${TEST_DIR}held_load.sjs?page`;
-    const sameSiteLoadHeld = TestUtils.topicObserved(
-      "http-on-modify-request",
-      subject => subject.QueryInterface(Ci.nsIChannel).URI.spec === heldUrl
-    );
+    const file = servePage(Site.offSite).answersNoContent();
+    const thanks = servePage().heldUntilReleased()
+      .html`<p>Thanks for downloading.</p>`;
+    const page = servePage().navigatesTo(file, { when: "DOMContentLoaded" })
+      .html`<p>Your download will start shortly.</p>`;
 
     try {
       await Assert.rejects(
-        PageExtractorParent.getHeadlessExtractor({
-          urlString:
-            `https://example.com${TEST_DIR}client_redirect.sjs?` +
-            `domcontentloaded|${encodeURIComponent(offSite)}`,
+        readPage(page, {
           callback: async pageExtractor => {
-            const browsingContext = await offSiteLoadEnded;
-            await SpecialPowers.spawn(browsingContext, [heldUrl], href => {
+            const browsingContext = await file.loadEnded;
+            await SpecialPowers.spawn(browsingContext, [thanks.url], href => {
               content.location.href = href;
             });
-            await sameSiteLoadHeld;
+            await thanks.requested;
             const { text } = await pageExtractor.getText();
             is(
               text,
-              "This page redirects itself.",
-              "The page is read while it loads another page on the site."
+              "Your download will start shortly.",
+              "The page is read while it loads the next page of the site."
             );
             throw new Error("The caller could not use the page.");
           },
@@ -365,71 +347,82 @@ add_task(
         "The caller's own error reaches it unchanged."
       );
     } finally {
-      await fetch(`https://example.com${TEST_DIR}held_load.sjs?release`);
+      await thanks.release();
     }
   }
 );
 
 /**
- * A page can start a load that never replaces it, the way a download page
- * starts its download. The page is read once that load ends, even when it got
- * ready while the load was still going.
+ * The same download page, serving the file from the site's own host, with the
+ * file held so the download is still going while the page is already ready.
+ *
+ *   example.com/download ──▶ example.com/installer.bin   held, then no document
+ *                            ▲ the read waits here ▲
+ *
+ * The page could be read the moment it is ready, but a page that is still
+ * fetching may yet be replaced by what it is fetching, and reading it early
+ * would hand the caller a page the user would never have seen. So the read
+ * waits out the load, and only then reads the page that outlived it.
  */
 add_task(async function test_headless_extraction_abandoned_same_site_load() {
-  const { PageExtractorParent } = ChromeUtils.importESModule(
-    "resource://gre/actors/PageExtractorParent.sys.mjs"
-  );
-  const held = serveHeldLoad("no-content");
+  const file = servePage().heldUntilReleased().answersNoContent();
+  const page = servePage().navigatesTo(file, { when: "DOMContentLoaded" })
+    .html`<p>Your download will start shortly.</p>`;
 
-  const read = PageExtractorParent.getHeadlessExtractor({
-    urlString: held.url,
+  const read = readPage(page, {
     callback: async pageExtractor => ({
       text: (await pageExtractor.getText())?.text,
       loading: await isLoading(pageExtractor.browsingContext),
     }),
   });
   ok(
-    await held.pageReadyDuringLoad(),
-    "The page got ready while its load was held."
+    await file.readyWhileHeld(),
+    "The page got ready while its download was held."
   );
-  await held.release();
+  await file.release();
 
   const { text, loading } = await read;
-  ok(!loading, "The page is read only once its load has ended.");
+  ok(!loading, "The page is read only once its download has ended.");
   is(
     text,
-    "This page redirects itself.",
+    "Your download will start shortly.",
     "The page is read after the load it started ends without replacing it."
   );
 });
 
 /**
- * A load the page started that commits replaces the page being waited on, so
- * the page it loads is read instead.
+ * The other way that wait can end: what the page was fetching turns out to be
+ * a page of its own, the way a slow landing page hands over to the article
+ * once it arrives.
+ *
+ *   example.com/landing ──▶ example.com/article   held, then a page
+ *   (thrown away)           (read this one)
+ *
+ * The landing page is gone from under the reader, and the article that took
+ * its place is what the user would be looking at, so it is what is read.
  */
 add_task(async function test_headless_extraction_held_replacement_load() {
-  const { PageExtractorParent } = ChromeUtils.importESModule(
-    "resource://gre/actors/PageExtractorParent.sys.mjs"
-  );
-  const held = serveHeldLoad("page");
+  const article = servePage().heldUntilReleased()
+    .html`<p>The article the landing page handed over to.</p>`;
+  const page = servePage().navigatesTo(article, { when: "DOMContentLoaded" })
+    .html`<p>Taking you to the article…</p>`;
 
-  const read = PageExtractorParent.getHeadlessExtractor({
-    urlString: held.url,
+  const read = readPage(page, {
     callback: async (pageExtractor, traceId) => ({
       text: (await pageExtractor.getText())?.text,
       flowId: traceId.flowId,
     }),
   });
   ok(
-    await held.pageReadyDuringLoad(),
-    "The page got ready while its load was held."
+    await article.readyWhileHeld(),
+    "The landing page got ready while the article was held."
   );
-  await held.release();
+  await article.release();
 
   const { text, flowId } = await read;
   is(
     text,
-    "The held page replaced the one that started it.",
+    "The article the landing page handed over to.",
     "The page that replaced the one being waited on is read."
   );
 
@@ -451,63 +444,67 @@ add_task(async function test_headless_extraction_held_replacement_load() {
 });
 
 /**
- * The History API and fragment navigation rewrite the address without loading
- * a page, and cannot leave the origin, which is how single-page apps move
- * between views. Such a page is read, not taken for a redirect off the site.
+ * Single-page apps move between views by rewriting the address: a mail client
+ * opening a message, a store moving from a listing to a product. No page is
+ * loaded, and the address cannot leave the origin.
+ *
+ *   example.com/app ──pushState / hash──▶ example.com/app/a-view
+ *   same document throughout, only the address changes
+ *
+ * The address changing under the reader looks exactly like a page sending the
+ * browser elsewhere. Taken for one, every app of this shape would be reported
+ * as having blocked the read.
  */
 add_task(async function test_headless_extraction_history_api() {
-  const { PageExtractorParent } = ChromeUtils.importESModule(
-    "resource://gre/actors/PageExtractorParent.sys.mjs"
-  );
-
-  for (const [mode, mechanism, address] of [
-    ["pushstate", "history.pushState()", "/pushed-by-the-page"],
-    ["replacestate", "history.replaceState()", "/replaced-by-the-page"],
-    ["hash", "location.hash", "#moved-by-the-page"],
+  for (const [via, address] of [
+    ["history.pushState", "/pushed-by-the-page"],
+    ["history.replaceState", "/replaced-by-the-page"],
+    ["location.hash", "#moved-by-the-page"],
   ]) {
-    const read = await PageExtractorParent.getHeadlessExtractor({
-      urlString: `https://example.com${TEST_DIR}client_redirect.sjs?${mode}|`,
-      callback: async pageExtractor => ({
-        text: (await pageExtractor.getText())?.text,
-        address: pageExtractor.browsingContext.currentURI.spec,
-      }),
-    });
+    const read = await readPage(
+      servePage().rewritesAddress({ via, to: address })
+        .html`<p>A single-page app.</p>`,
+      {
+        callback: async pageExtractor => ({
+          text: (await pageExtractor.getText())?.text,
+          address: pageExtractor.browsingContext.currentURI.spec,
+        }),
+      }
+    );
     // Without this the task would pass whether or not the page ever called
     // the API, which is the whole point of the case.
     ok(
       read.address.endsWith(address),
-      `${mechanism} moved the address to ${address}, so the API ran.`
+      `${via} moved the address to ${address}, so the API ran.`
     );
     is(
       read.text,
-      "This page redirects itself.",
-      `${mechanism}: the page is still read after rewriting its address.`
+      "A single-page app.",
+      `${via}: the page is still read after rewriting its address.`
     );
   }
 });
 
 /**
- * Rewriting the address within the page does not load a new one, so the read
- * waits once for the page to get ready.
+ * The same app, counted rather than read. A view change makes no new page, so
+ * there is nothing new to wait for: a read that started a fresh wait on every
+ * view change would keep paying the settle delay for an app that merely moves
+ * around, and the busiest apps would be the slowest to read.
  */
 add_task(async function test_headless_extraction_history_api_waits_once() {
-  const { PageExtractorParent } = ChromeUtils.importESModule(
-    "resource://gre/actors/PageExtractorParent.sys.mjs"
-  );
-
-  for (const [mode, mechanism] of [
-    ["pushstate", "history.pushState()"],
-    ["hash", "location.hash"],
-  ]) {
-    const flowId = await PageExtractorParent.getHeadlessExtractor({
-      urlString: `https://example.com${TEST_DIR}client_redirect.sjs?${mode}|`,
-      callback: async (pageExtractor, traceId) => {
-        // Settles after any wait already started on this page, so the count
-        // below is final.
-        await pageExtractor.waitForPageReady();
-        return traceId.flowId;
-      },
-    });
+  for (const via of ["history.pushState", "location.hash"]) {
+    const flowId = await readPage(
+      servePage().rewritesAddress({ via, to: "/a-view" })
+        .html`<p>A single-page app.</p>`,
+      {
+        callback: async (pageExtractor, traceId) => {
+          // Settles after any wait already started on this page, so the count
+          // below is final.
+          await pageExtractor.waitForPageReady();
+          return traceId.flowId;
+        },
+      }
+    );
     const waits = Glean.pageExtractor.phase
       .testGetValue("page-extractor")
       .filter(
@@ -516,29 +513,33 @@ add_task(async function test_headless_extraction_history_api_waits_once() {
           e.extra.process === "parent" &&
           e.extra.flow_id === flowId
       );
-    is(waits.length, 1, `${mechanism}: the read waited for one page.`);
+    is(waits.length, 1, `${via}: the read waited for one page.`);
   }
 });
 
 /**
- * A page that reloads itself every few minutes, the way news front pages do,
- * would not be replaced before the read gives up, so it is read as it is.
+ * News front pages keep themselves current by scheduling a reload minutes out.
+ * The page has a replacement coming, but not for five minutes.
+ *
+ *   example.com/news ──Refresh: 300──▶ example.com/news  (in five minutes)
+ *                                      long after the read gave up
+ *
+ * A read that treats any scheduled reload as a page about to be replaced would
+ * wait out its whole deadline and return nothing, for a page that was ready
+ * and complete the entire time.
  */
 add_task(async function test_headless_extraction_long_self_refresh() {
-  const { PageExtractorParent } = ChromeUtils.importESModule(
-    "resource://gre/actors/PageExtractorParent.sys.mjs"
-  );
+  const newsPage = servePage().html`<p>The news, as of a minute ago.</p>`;
 
-  for (const [mode, mechanism] of [
-    ["longrefresh", '<meta http-equiv="refresh" content="300">'],
-    ["longrefreshheader", "Refresh: 300"],
+  for (const [page, mechanism] of [
+    [newsPage.refreshesAfter(300), '<meta http-equiv="refresh" content="300">'],
+    [newsPage.refreshesAfter(300, { via: "header" }), "Refresh: 300"],
     [
-      "malformedrefresh",
+      newsPage.refreshesAfter(300, { via: "header" }).refreshDeclaration("0x"),
       '<meta http-equiv="refresh" content="0x"> beside Refresh: 300',
     ],
   ]) {
-    const read = await PageExtractorParent.getHeadlessExtractor({
-      urlString: `https://example.com${TEST_DIR}client_redirect.sjs?${mode}|`,
+    const read = await readPage(page, {
       callback: async pageExtractor => ({
         text: (await pageExtractor.getText())?.text,
         refreshPending: await SpecialPowers.spawn(
@@ -553,32 +554,36 @@ add_task(async function test_headless_extraction_long_self_refresh() {
     ok(read.refreshPending, `${mechanism} scheduled a refresh.`);
     is(
       read.text,
-      "This page redirects itself.",
+      "The news, as of a minute ago.",
       `${mechanism}: the page is read without waiting for its refresh.`
     );
   }
 });
 
 /**
- * A short refresh whose URL does not parse is dropped by the docshell, but its
- * time is still read, so a long refresh beside it is waited on until the read
- * gives up.
+ * The same news page, with a refresh declaration a content management system
+ * mangled into something that does not parse. The docshell drops it, so no
+ * reload is ever coming, but the read cannot see that: it still has the long
+ * refresh beside it to go on, and waits out its deadline for a replacement
+ * that will not arrive.
+ *
+ *   <meta http-equiv="refresh" content="0; url=https://[">   dropped
+ *   Refresh: 300                                             the read waits
  */
 add_task(async function test_headless_extraction_unparsable_refresh_url() {
-  const { PageExtractorParent } = ChromeUtils.importESModule(
-    "resource://gre/actors/PageExtractorParent.sys.mjs"
-  );
-
   await SpecialPowers.pushPrefEnv({
     set: [["browser.ml.pageExtractor.headlessTimeoutMs", 500]],
   });
 
   let text;
   try {
-    ({ text } = await PageExtractorParent.getHeadlessExtractor({
-      urlString: `https://example.com${TEST_DIR}client_redirect.sjs?unparsableurlrefresh|`,
-      callback: pageExtractor => pageExtractor.getText(),
-    }));
+    ({ text } = await readPage(
+      servePage()
+        .refreshesAfter(300, { via: "header" })
+        .refreshDeclaration("0; url=https://[")
+        .html`<p>The news, as of a minute ago.</p>`,
+      { callback: pageExtractor => pageExtractor.getText() }
+    ));
   } catch (error) {
     // Only the timeout from waiting on the dropped refresh is the known
     // failure; anything else must fail the test rather than hide behind it.
@@ -591,7 +596,7 @@ add_task(async function test_headless_extraction_unparsable_refresh_url() {
   // scheduled, so the dropped declaration cannot be told apart from them.
   todo_is(
     text,
-    "This page redirects itself.",
+    "The news, as of a minute ago.",
     "The page is read without waiting on the dropped refresh."
   );
 
@@ -604,9 +609,6 @@ add_task(async function test_headless_extraction_unparsable_refresh_url() {
  * another part of one site.
  */
 add_task(async function test_headless_extraction_loopback_port() {
-  const { PageExtractorParent } = ChromeUtils.importESModule(
-    "resource://gre/actors/PageExtractorParent.sys.mjs"
-  );
   const { HttpServer } = ChromeUtils.importESModule(
     "resource://testing-common/httpd.sys.mjs"
   );
@@ -641,8 +643,8 @@ add_task(async function test_headless_extraction_loopback_port() {
   const requestedOrigin = `http://localhost:${requested.identity.primaryPort}`;
 
   await Assert.rejects(
-    readAtDeadline(otherServiceUrl, {
-      urlString: `${requestedOrigin}/to-another-port`,
+    readPage(`${requestedOrigin}/to-another-port`, {
+      untilReaching: otherServiceUrl,
       callback: () =>
         ok(false, "The callback must not run for a different local service."),
     }),
@@ -651,8 +653,7 @@ add_task(async function test_headless_extraction_loopback_port() {
     "A redirect to another port on the same loopback host is a block."
   );
 
-  const result = await PageExtractorParent.getHeadlessExtractor({
-    urlString: `${requestedOrigin}/to-another-path`,
+  const result = await readPage(`${requestedOrigin}/to-another-path`, {
     callback: pageExtractor => pageExtractor.getText(),
   });
   is(
@@ -666,70 +667,65 @@ add_task(async function test_headless_extraction_loopback_port() {
 });
 
 /**
- * The redirects a site sends before serving its content, each named in the
- * cases below. All stay on the requested site, so the extraction completes.
+ * Sites spread their content across hosts and schemes before serving it: an
+ * apex that hands over to www, a locale or mobile subdomain, an http address
+ * upgraded to https. Each case below is a hop a real site makes on the way to
+ * its own page.
+ *
+ *   http://example.com ──▶ https://example.com ──▶ https://www.example.com
+ *   same site at every hop; the article at the end is the one asked for
+ *
+ * A read that took any of these for the site sending it elsewhere would report
+ * a block for a large part of the web.
  */
 add_task(async function test_headless_extraction_same_site_redirects() {
-  const { PageExtractorParent } = ChromeUtils.importESModule(
-    "resource://gre/actors/PageExtractorParent.sys.mjs"
-  );
-
   // HTTPS-First would upgrade the http requests before the server could.
   await SpecialPowers.pushPrefEnv({
     set: [["dom.security.https_first", false]],
   });
 
-  const target = host => `https://${host}${TEST_DIR}redirect_target.html`;
-  const redirect = (origin, to) => `${origin}${TEST_DIR}redirect_to.sjs?${to}`;
+  const article = site => servePage(site).html`<p>The article.</p>`;
 
   const cases = [
     {
       name: "http to https upgrade",
-      // eslint-disable-next-line sdl/no-insecure-url
-      url: redirect("http://example.com", target("example.com")),
+      page: servePage(Site.insecure).redirectsTo(article(Site.requested)),
     },
     {
       name: "apex to www",
-      url: redirect("https://example.com", target("www.example.com")),
+      page: servePage().redirectsTo(article(Site.www)),
     },
     {
       name: "www to apex",
-      url: redirect("https://www.example.com", target("example.com")),
+      page: servePage(Site.www).redirectsTo(article(Site.requested)),
     },
     {
       name: "locale or mobile subdomain",
-      url: redirect("https://example.com", target("test1.example.com")),
+      page: servePage().redirectsTo(article(Site.subdomain)),
     },
     {
       name: "moved page on the same host",
-      url: redirect("https://example.com", target("example.com")),
+      page: servePage().redirectsTo(article(Site.requested)),
     },
     {
       name: "https to http downgrade on a non-anonymous fetch",
-      url: redirect(
-        "https://example.com",
-        // eslint-disable-next-line sdl/no-insecure-url
-        `http://www.example.com${TEST_DIR}redirect_target.html`
-      ),
+      page: servePage().redirectsTo(article(Site.insecureWww)),
     },
     {
       name: "http apex to https www chain",
-      url: redirect(
-        // eslint-disable-next-line sdl/no-insecure-url
-        "http://example.com",
-        redirect("https://example.com", target("www.example.com"))
+      page: servePage(Site.insecure).redirectsTo(
+        servePage().redirectsTo(article(Site.www))
       ),
     },
   ];
 
-  for (const { name, url } of cases) {
-    const result = await PageExtractorParent.getHeadlessExtractor({
-      urlString: url,
+  for (const { name, page } of cases) {
+    const result = await readPage(page, {
       callback: async pageExtractor => pageExtractor.getText(),
     });
     is(
       result.text,
-      "This page was reached through a redirect.",
+      "The article.",
       `${name}: the redirect stays on the requested site and the extraction completes.`
     );
   }
@@ -738,52 +734,63 @@ add_task(async function test_headless_extraction_same_site_redirects() {
 });
 
 /**
- * A chain may leave the site and come back, the way a consent or sign-on host
- * hands the request on. Only where it finally lands matters, so example.com
- * to w3c-test.org and back is read.
+ * Consent and single sign-on hosts hand a request on and then hand it back, so
+ * a chain can leave the site and return before anything is served.
+ *
+ *   example.com ──▶ consent host ──▶ example.com/article
+ *                   off the site      back on it, and where it lands
+ *
+ * Only where the chain lands says whether the read got the site it asked for.
+ * Giving up at the first hop off-site would fail every site behind a consent
+ * wall, which in Europe is most of them.
  */
 add_task(async function test_headless_extraction_offsite_bounce() {
-  const { PageExtractorParent } = ChromeUtils.importESModule(
-    "resource://gre/actors/PageExtractorParent.sys.mjs"
-  );
+  const article = servePage().html`<p>The article.</p>`;
+  const consent = servePage(Site.offSite).redirectsTo(article);
 
-  const landing = `https://example.com${TEST_DIR}redirect_target.html`;
-  const bounce = `https://w3c-test.org${TEST_DIR}redirect_to.sjs?${landing}`;
-
-  const result = await PageExtractorParent.getHeadlessExtractor({
-    urlString: `https://example.com${TEST_DIR}redirect_to.sjs?${bounce}`,
+  const result = await readPage(servePage().redirectsTo(consent), {
     callback: pageExtractor => pageExtractor.getText(),
   });
   is(
     result.text,
-    "This page was reached through a redirect.",
+    "The article.",
     "A chain that bounces off-site and back is read from where it landed."
   );
 });
 
 /**
- * A redirect to another registrable domain is off the requested site even when
- * the name matches, because the public suffix list hands out suffixes such as
- * github.io: a same-name host can belong to anyone.
+ * Matching names prove nothing about who owns a host: the public suffix list
+ * hands out suffixes such as github.io, where example.github.io and
+ * other.github.io are strangers. A read that landed on example.org after
+ * asking for example.com has been handed someone else's page.
+ *
+ *   example.com ──▶ example.org   another registrable domain, another owner
  */
 add_task(async function test_headless_extraction_same_name_other_domain() {
-  const target = `https://example.org${TEST_DIR}redirect_target.html`;
+  const strangersPage = servePage(Site.sameNameOtherDomain)
+    .html`<p>A page belonging to someone else.</p>`;
+
   await Assert.rejects(
-    readAtDeadline(target, {
-      urlString: `https://example.com${TEST_DIR}redirect_to.sjs?${target}`,
+    readPage(servePage().redirectsTo(strangersPage), {
+      untilReaching: strangersPage,
       callback: () =>
         ok(false, "The callback must not run for another registrable domain."),
     }),
     error =>
-      error.name === "BlockedError" && error.message.includes("example.org"),
+      error.name === "BlockedError" &&
+      error.message.includes(strangersPage.url),
     "example.com to example.org is a block, not the same site."
   );
 });
 
 /**
- * An intranet host that redirects to a public domain reusing its name has left
- * the requested site: without a known public suffix on both sides, the name
- * alone proves nothing.
+ * An intranet host has no public suffix to compare, so a public domain that
+ * reuses its name is not shown to be the same site by the name alone — and an
+ * intranet page is exactly the kind of page that must not be read from a
+ * stranger who registered the matching public name.
+ *
+ *   http://httpsfirst.local ──▶ http://httpsfirst.com
+ *   intranet                    a public domain reusing the name
  */
 add_task(async function test_headless_extraction_intranet_name_collision() {
   // HTTPS-First would upgrade the http requests before the server could.
@@ -791,12 +798,12 @@ add_task(async function test_headless_extraction_intranet_name_collision() {
     set: [["dom.security.https_first", false]],
   });
 
-  // eslint-disable-next-line sdl/no-insecure-url
-  const target = `http://httpsfirst.com${TEST_DIR}redirect_target.html`;
+  const publicNamesake = servePage(Site.intranetNameOnPublicDomain)
+    .html`<p>The public site that shares the name.</p>`;
+
   await Assert.rejects(
-    readAtDeadline(target, {
-      // eslint-disable-next-line sdl/no-insecure-url
-      urlString: `http://httpsfirst.local${TEST_DIR}redirect_to.sjs?${target}`,
+    readPage(servePage(Site.intranet).redirectsTo(publicNamesake), {
+      untilReaching: publicNamesake,
       callback: () =>
         ok(
           false,
@@ -811,8 +818,12 @@ add_task(async function test_headless_extraction_intranet_name_collision() {
 });
 
 /**
- * An anonymous fetch must stay on https: a same-site redirect down to http is
- * not handed to the callback.
+ * An anonymous read fetches a page the user never asked to visit, so it is
+ * held to https throughout: the same hop the test above accepts for an
+ * ordinary read is refused here, because content arriving in the clear can be
+ * rewritten by anyone on the path.
+ *
+ *   https://example.com ──▶ http://www.example.com   same site, but in the clear
  */
 add_task(async function test_headless_extraction_anonymous_http_downgrade() {
   // HTTPS-First would upgrade the http destination and hide the downgrade.
@@ -820,11 +831,11 @@ add_task(async function test_headless_extraction_anonymous_http_downgrade() {
     set: [["dom.security.https_first", false]],
   });
 
-  // eslint-disable-next-line sdl/no-insecure-url
-  const target = `http://www.example.com${TEST_DIR}redirect_target.html`;
+  const inTheClear = servePage(Site.insecureWww).html`<p>The article.</p>`;
+
   await Assert.rejects(
-    readAtDeadline(target, {
-      urlString: `https://example.com${TEST_DIR}redirect_to.sjs?${target}`,
+    readPage(servePage().redirectsTo(inTheClear), {
+      untilReaching: inTheClear,
       anonymousFetch: true,
       callback: () =>
         ok(false, "The callback must not run for a page downgraded to http."),

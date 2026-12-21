@@ -180,40 +180,46 @@ add_task(async function test_anonymous_fetch_rejects_non_loopback_http() {
 });
 
 /**
- * The anonymous fetch's sandbox blocks what a document declares, not what its
- * script does. The meta refresh never runs: it points off-site, so a run
- * would fail the read. location.replace() runs, pointing back at the site.
+ * The sandbox an anonymous read puts around a page blocks what the document
+ * declares, not what its script does. A meta refresh is an automatic feature
+ * the sandbox withholds; a script setting location is the page running code,
+ * which it is still allowed to do.
+ *
+ *   <meta http-equiv="refresh" url=challenge host>  withheld: the article stays
+ *   location.replace(example.com/article)           runs: the article is read
+ *
+ * So a page cannot use a declaration to walk an anonymous read off the site,
+ * and an ordinary single-page app still reaches the view it means to show.
  */
 add_task(async function test_anonymous_fetch_meta_refresh_never_runs() {
-  const selfRedirect = (mode, to) =>
-    `https://example.com${TEST_DIR}client_redirect.sjs?` +
-    `${mode}|${encodeURIComponent(to)}`;
+  const challenge = servePage(Site.offSite).html`<p>Verify you are human.</p>`;
+  const article = servePage().html`<p>The article.</p>`;
 
-  const refreshed = await PageExtractorParent.getHeadlessExtractor({
-    urlString: selfRedirect(
-      "meta",
-      `https://w3c-test.org${TEST_DIR}redirect_target.html`
-    ),
-    callback: async pageExtractor => pageExtractor.getText(),
-    anonymousFetch: true,
-  });
+  const refreshed = await readPage(
+    servePage().navigatesTo(challenge, { via: "meta refresh" })
+      .html`<p>Taking you to the article…</p>`,
+    {
+      callback: async pageExtractor => pageExtractor.getText(),
+      anonymousFetch: true,
+    }
+  );
   is(
     refreshed.text,
-    "This page redirects itself.",
+    "Taking you to the article…",
     "the meta refresh never runs, so the requested page is the one read"
   );
 
-  const replaced = await PageExtractorParent.getHeadlessExtractor({
-    urlString: selfRedirect(
-      "replace",
-      `https://example.com${TEST_DIR}redirect_target.html`
-    ),
-    callback: async pageExtractor => pageExtractor.getText(),
-    anonymousFetch: true,
-  });
+  const replaced = await readPage(
+    servePage().navigatesTo(article, { via: "location.replace" })
+      .html`<p>Taking you to the article…</p>`,
+    {
+      callback: async pageExtractor => pageExtractor.getText(),
+      anonymousFetch: true,
+    }
+  );
   is(
     replaced.text,
-    "This page was reached through a redirect.",
+    "The article.",
     "location.replace() is script rather than an automatic feature, so it is followed"
   );
 });
@@ -370,8 +376,14 @@ add_task(async function test_anonymous_fetch_no_persisted_side_effects() {
 });
 
 /**
- * Downloads are sandboxed in an anonymous read, so a download the page starts
- * is blocked, and the page is read once it is.
+ * A "your download will start shortly" page, read anonymously. The page sends
+ * the browser at the file, as SourceForge and vendor installer pages do.
+ *
+ *   example.com/download ──▶ example.com/installer.bin   held, an attachment
+ *
+ * A read the user never asked for must not leave a file in their downloads, so
+ * the sandbox blocks the save. The page itself is still the page worth
+ * reading, and is read once the download it started has ended.
  */
 add_task(async function test_anonymous_fetch_page_started_download() {
   const { Downloads } = ChromeUtils.importESModule(
@@ -379,10 +391,12 @@ add_task(async function test_anonymous_fetch_page_started_download() {
   );
   const downloads = await Downloads.getList(Downloads.ALL);
   const downloadCount = (await downloads.getAll()).length;
-  const held = serveHeldLoad("download");
 
-  const read = PageExtractorParent.getHeadlessExtractor({
-    urlString: held.url,
+  const file = servePage().heldUntilReleased().servesDownload();
+  const page = servePage().navigatesTo(file, { when: "DOMContentLoaded" })
+    .html`<p>Your download will start shortly.</p>`;
+
+  const read = readPage(page, {
     anonymousFetch: true,
     callback: async pageExtractor => ({
       text: (await pageExtractor.getText())?.text,
@@ -390,16 +404,16 @@ add_task(async function test_anonymous_fetch_page_started_download() {
     }),
   });
   ok(
-    await held.pageReadyDuringLoad(),
+    await file.readyWhileHeld(),
     "The page got ready while its download was held."
   );
-  await held.release();
+  await file.release();
 
   const { text, loading } = await read;
   ok(!loading, "The page is read only once its download has ended.");
   is(
     text,
-    "This page redirects itself.",
+    "Your download will start shortly.",
     "The page that started the download is read."
   );
   is(

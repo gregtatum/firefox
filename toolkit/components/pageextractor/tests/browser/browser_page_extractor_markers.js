@@ -606,8 +606,8 @@ add_task(async function test_page_extractor_headless_teardown_unloads_wait() {
 
   try {
     await Assert.rejects(
-      readAtDeadline(url, {
-        urlString: url,
+      readPage(url, {
+        untilReaching: url,
         callback: () =>
           ok(false, "The callback must not run for a page that never loaded."),
       }),
